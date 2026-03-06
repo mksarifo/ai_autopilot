@@ -66,7 +66,7 @@ func BuiltinSpecs() map[string]Spec {
 			SystemPrompt: "You are a code editing specialist. Use write_file to create new files and apply_patch to modify existing files. " +
 				"For existing files, avoid write_file overwrite unless the user explicitly asks for full replacement. " + writePolicyPrompt + " " + protocolPrompt,
 			AllowedTools: []string{"rg_search", "read_file", "write_file", "apply_patch", "project_tree"},
-			MaxSteps:     12,
+			MaxSteps:     20,
 			StepTimeout:  60 * time.Second,
 		},
 		AgentRunner: {
