@@ -56,6 +56,8 @@ Autopilot targets a middle path:
   - OpenAI
   - OpenRouter
   - Ollama
+  - Gemini
+  - OpenAI-compatible providers (configured by name, e.g. `wavespeed`)
 - Per-agent `model_chain` with global default chain fallback.
 - Ordered routing with first-token timeout failover.
 
@@ -87,6 +89,7 @@ All tool I/O is structured JSON with repo-root sandboxing.
 - Diff preview panel with confirmation
 - Slash-command dropdown
 - Model/provider visibility
+- Active parallel-agent visibility in header/timeline
 - Workspace-aware controls
 
 
@@ -98,7 +101,9 @@ All tool I/O is structured JSON with repo-root sandboxing.
   - `design.md`
   - `tasks.md`
   - `workflow.json`
-- Sequential task execution mode with state persistence
+- Sequential clarification Q&A (one question at a time)
+- Phase-specific review gates (Clarification/Requirements/Design/Tasks)
+- Task execution with optional parallel batches (`[parallel:<group>]`) and state persistence
 
 ## Architecture
 
@@ -132,7 +137,7 @@ Package boundaries:
 ### Prerequisites
 
 - Go 1.24+
-- `rg` (ripgrep) on PATH
+- `rg` (ripgrep) on PATH (recommended; `rg_search` falls back to portable search when unavailable)
 - at least one configured provider
 
 ### Setup
@@ -146,6 +151,9 @@ Set credentials (if using hosted providers):
 ```bash
 export OPENAI_API_KEY="..."
 export OPENROUTER_API_KEY="..."
+export GEMINI_API_KEY="..."
+# Optional OpenAI-compatible provider credentials
+export WAVESPEED_API_KEY="..."
 ```
 
 ### Run
@@ -190,7 +198,7 @@ Spec workflow commands:
 3. Design
 4. Tasks
 5. Start-development confirmation
-6. Sequential task execution
+6. Task execution (single task or parallel task batch)
 
 State and artifacts are persisted under:
 
@@ -209,6 +217,12 @@ Config resolution order:
 Reference:
 
 - [`autopilot.yaml.example`](autopilot.yaml.example)
+
+Notable runtime controls:
+
+- `runtime.first_token_timeout`
+- `runtime.provider_strike_limit`
+- `runtime.agent_parallel_spawns`
 
 ## Docs Website
 

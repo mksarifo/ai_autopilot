@@ -39,6 +39,8 @@ No business orchestration lives here.
   - Ollama
   - OpenAI
   - OpenRouter
+  - Gemini
+  - OpenAI-compatible (named providers from config)
 - router with ordered fallback and first-token checks
 
 ### `internal/tools`
@@ -100,4 +102,3 @@ Any malformed, mixed-text, or unsupported envelope is treated as protocol failur
 5. Tool calls execute if allowed
 6. Tool result envelope is injected back to model
 7. Session completes on valid `final`
-

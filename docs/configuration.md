@@ -28,13 +28,27 @@ models:
   default_chain:
     - provider: openai
       model: gpt-4.1-mini
+      temperature: 0.2
+    - provider: gemini
+      model: gemini-2.0-flash
+      temperature: 0.2
     - provider: openrouter
       model: openai/gpt-4.1-mini
+      temperature: 0.2
     - provider: ollama
       model: qwen3:8b
+      temperature: 0.2
 ```
 
-Provider client settings are under `models.providers.{ollama|openai|openrouter}`.
+`temperature` is configured per model target (not globally in `runtime`).
+
+Provider client settings are under:
+
+- `models.providers.ollama`
+- `models.providers.openai`
+- `models.providers.openrouter`
+- `models.providers.gemini`
+- `models.providers.openai_compatible.<provider_name>`
 
 ### Credentials
 
@@ -43,6 +57,24 @@ Use env vars with `api_key_env`:
 ```yaml
 openai:
   api_key_env: OPENAI_API_KEY
+
+gemini:
+  api_key_env: GEMINI_API_KEY
+
+openai_compatible:
+  wavespeed:
+    base_url: https://api.wavespeed.ai/v1
+    api_key_env: WAVESPEED_API_KEY
+```
+
+For `openai_compatible`, use the map key as the `provider` value in model chains:
+
+```yaml
+models:
+  default_chain:
+    - provider: wavespeed
+      model: gpt-4.1-mini
+      temperature: 0.2
 ```
 
 Do not commit raw API keys in YAML.
@@ -59,8 +91,10 @@ agents:
     model_chain:
       - provider: openai
         model: gpt-4.1-mini
+        temperature: 0.2
       - provider: ollama
         model: qwen3:8b
+        temperature: 0.2
 ```
 
 ## Runtime
@@ -71,12 +105,21 @@ Important reliability and safety settings:
 - `default_step_timeout` (default `12s`)
 - `first_token_timeout` (default `4s`)
 - `provider_strike_limit` (default `1`)
+- `agent_parallel_spawns` (per-agent cap for parallel spec task execution)
 - `max_tool_calls`
 - `max_repeat_delegations`
 - `max_repeated_tool_errors`
 - `max_delegate_depth`
 - `patch_confirm_timeout`
 - `tool_confirm_timeout`
+
+Example:
+
+```yaml
+runtime:
+  agent_parallel_spawns:
+    editor: 2
+```
 
 ## Tools
 
@@ -100,9 +143,9 @@ logging:
 ```
 
 By default logging is file-oriented to avoid TUI disruption.
+Autopilot writes to a single leveled log file (no split chat/tools log files).
 
 ## TUI
 
 - `max_log_lines`
 - `show_raw_envelopes`
-

@@ -29,6 +29,7 @@ All artifacts are workspace-scoped:
 ## Workflow Phases
 
 1. Clarification
+   - clarification questions are handled one-by-one in sequence
 2. Requirements
 3. Design
 4. Tasks
@@ -68,13 +69,19 @@ Required sections:
 
 ## Execution Mode
 
-Execution runs task-by-task with the editor agent:
+Execution supports single-task and parallel-task batches with the editor agent:
 
 1. mark first pending task `[~]`
-2. execute implementation for that task
-3. mark `[x]` on success
-4. retry once on failure
-5. stop on repeated failure with `last_error`
+2. if tasks include `[parallel:<group>]` (or `[p:<group>]`), eligible tasks in the same group can run in the same batch
+3. execute implementation for each selected task
+4. mark `[x]` on success
+5. retry up to configured attempt budget on failure
+6. stop on repeated failure with `last_error`
+
+Parallel execution is bounded by:
+
+- controller worker cap
+- per-agent spawn limits (`runtime.agent_parallel_spawns`)
 
 ## State Persistence
 
@@ -89,3 +96,13 @@ Execution runs task-by-task with the editor agent:
 
 Resume behavior is file-backed and deterministic.
 
+## Review Gates in TUI
+
+Review prompts are phase-specific and explicit:
+
+- Clarification review is pending...
+- Requirements review is pending...
+- Design review is pending...
+- Tasks review is pending...
+
+`/spec status` renders a readable multi-line summary including feature, phase, gate, current task, and last error.

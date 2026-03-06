@@ -15,6 +15,7 @@ The interface is organized into:
 
 - token-by-token streaming in chat
 - active model/provider shown during steps
+- active parallel sessions shown by agent (header + tools timeline)
 - tool calls/results shown in timeline
 - confirmation prompts for sensitive actions
 
@@ -68,3 +69,4 @@ Status includes:
 - step
 - token counters
 
+When spec workflow is active, review and clarification gates are phase-specific (for example: Requirements review pending, Design review pending, Tasks review pending) and `/spec status` prints a multi-line summary in chat.

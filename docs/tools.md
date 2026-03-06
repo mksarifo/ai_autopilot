@@ -13,6 +13,7 @@ Autopilot tools are deterministic, JSON-driven, and constrained to repo scope.
 ## `rg_search`
 
 - wraps ripgrep (`rg --json`)
+- automatically falls back to portable in-process search when `rg` is not installed
 - structured match output:
   - file
   - line
@@ -51,6 +52,7 @@ Autopilot tools are deterministic, JSON-driven, and constrained to repo scope.
 - all paths resolved under repo root
 - no absolute path traversal
 - tool allowlist enforced per agent
+- workflow-specific write scopes can further restrict writes (for example, spec doc generation path scopes)
 - sensitive tools can require explicit confirmation
 - patch apply requires confirmation unless policy overrides
 
@@ -58,4 +60,3 @@ Autopilot tools are deterministic, JSON-driven, and constrained to repo scope.
 
 Tool failures are surfaced as structured `tool_result` errors in-loop.
 Runtime loop guards prevent repeated identical tool failure loops from running indefinitely.
-

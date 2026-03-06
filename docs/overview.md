@@ -17,7 +17,7 @@ It focuses on deterministic tooling, strict protocol enforcement, and operationa
 - Multi-agent orchestration:
   - `orchestrator`, `planner`, `editor`, `runner`
 - Provider abstraction and fallback routing:
-  - OpenAI, OpenRouter, Ollama
+  - OpenAI, OpenRouter, Ollama, Gemini, OpenAI-compatible providers
 - First-token timeout failover between model targets
 - Strict envelope protocol for `final` and `tool_call`
 - Safe tools:
@@ -30,6 +30,9 @@ It focuses on deterministic tooling, strict protocol enforcement, and operationa
 - Diff preview and user confirmation before patch apply
 - Slash command UX for agent/workspace/control flows
 - Spec-driven workflow using `/spec`
+  - sequential clarification Q&A
+  - phase review gates
+  - optional parallel task batches with bounded worker caps
 
 ## Architecture Snapshot
 
@@ -61,4 +64,3 @@ internal/
 - [Configuration](#/configuration)
 - [Tools and Safety](#/tools)
 - [Spec Workflow](#/spec-workflow)
-

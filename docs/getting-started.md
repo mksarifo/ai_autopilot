@@ -3,11 +3,13 @@
 ## Prerequisites
 
 - Go 1.24+
-- `rg` (ripgrep) available in `PATH`
+- `rg` (ripgrep) available in `PATH` (recommended; `rg_search` has a portable fallback if missing)
 - At least one model provider configured:
   - Ollama (local)
   - OpenAI
   - OpenRouter
+  - Gemini
+  - OpenAI-compatible providers (for example Wavespeed)
 
 Optional for docs local preview:
 
@@ -28,6 +30,9 @@ Configure credentials via environment variables:
 ```bash
 export OPENAI_API_KEY="..."
 export OPENROUTER_API_KEY="..."
+export GEMINI_API_KEY="..."
+# Optional OpenAI-compatible provider
+export WAVESPEED_API_KEY="..."
 ```
 
 ## Run Autopilot
@@ -74,4 +79,3 @@ python3 -m http.server 8080
 Open:
 
 - [http://localhost:8080](http://localhost:8080)
-

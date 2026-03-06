@@ -43,6 +43,11 @@ Check:
 - tool registration at startup
 - runtime safety policies
 
+## `rg` not installed
+
+`rg_search` falls back to a portable in-process search path if ripgrep is unavailable.
+Install ripgrep for better performance on large repositories.
+
 ## `run_cmd` rejected
 
 Command prefix must match configured allowlist exactly.
@@ -66,4 +71,3 @@ Runtime includes delegation and repeated-tool-error loop guards. If triggered, i
 - Keep `default_step_timeout` bounded for responsiveness.
 - Keep `run_cmd` allowlist minimal.
 - Avoid committing local credentialed config files.
-
