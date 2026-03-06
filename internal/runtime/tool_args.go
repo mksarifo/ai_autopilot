@@ -1,0 +1,506 @@
+package runtime
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+)
+
+// normalizeToolCallArgs supports schema-constrained providers by accepting:
+// args = {"json":"{...}"}
+// and unwrapping it to the expected args object { ... }.
+func normalizeToolCallArgs(raw json.RawMessage) (json.RawMessage, error) {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return nil, fmt.Errorf("decode tool args envelope: %w", err)
+	}
+	encoded, hasEncoded := obj["json"]
+	if !hasEncoded {
+		return append(json.RawMessage(nil), raw...), nil
+	}
+
+	var payload string
+	if err := json.Unmarshal(encoded, &payload); err != nil {
+		return nil, fmt.Errorf(`tool_call args field "json" must be a string: %w`, err)
+	}
+	payload = strings.TrimSpace(payload)
+	if payload == "" {
+		return nil, errors.New(`tool_call args field "json" must not be empty`)
+	}
+
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(payload), &parsed); err != nil {
+		if extracted, ok := extractFirstJSONObject(payload); ok {
+			if err2 := json.Unmarshal([]byte(extracted), &parsed); err2 == nil {
+				rebuilt, err3 := json.Marshal(parsed)
+				if err3 == nil {
+					return json.RawMessage(rebuilt), nil
+				}
+			}
+		}
+		if salvaged, ok := salvageArgsFromBrokenPayload(payload); ok {
+			rebuilt, err2 := json.Marshal(salvaged)
+			if err2 == nil {
+				return json.RawMessage(rebuilt), nil
+			}
+		}
+		// If wrapper payload is malformed but wrapper includes additional explicit
+		// keys, fall back to those keys instead of hard-failing immediately.
+		if len(obj) > 1 {
+			delete(obj, "json")
+			rebuiltFallback, err2 := json.Marshal(obj)
+			if err2 == nil {
+				return json.RawMessage(rebuiltFallback), nil
+			}
+		}
+		return nil, fmt.Errorf(`tool_call args field "json" must contain a JSON object: %w`, err)
+	}
+	rebuilt, err := json.Marshal(parsed)
+	if err != nil {
+		return nil, fmt.Errorf("re-encode normalized tool args: %w", err)
+	}
+	return json.RawMessage(rebuilt), nil
+}
+
+func extractFirstJSONObject(s string) (string, bool) {
+	start := strings.IndexByte(s, '{')
+	if start < 0 {
+		return "", false
+	}
+	depth := 0
+	inString := false
+	escaped := false
+	for i := start; i < len(s); i++ {
+		c := s[i]
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return s[start : i+1], true
+			}
+		}
+	}
+	return "", false
+}
+
+func salvageArgsFromBrokenPayload(payload string) (map[string]any, bool) {
+	trimmed := strings.TrimSpace(payload)
+	if trimmed == "" {
+		return nil, false
+	}
+
+	out := map[string]any{}
+	if v, ok := extractLooseStringField(trimmed, "agent_id"); ok {
+		out["agent_id"] = v
+	}
+	if v, ok := extractLooseStringField(trimmed, "prompt"); ok {
+		out["prompt"] = v
+	}
+	if v, ok := extractLooseStringField(trimmed, "path"); ok {
+		out["path"] = v
+	}
+	if v, ok := extractLooseStringField(trimmed, "content"); ok {
+		out["content"] = v
+	}
+	if v, ok := extractLooseStringField(trimmed, "diff"); ok {
+		out["diff"] = v
+	}
+	if _, exists := out["diff"]; !exists {
+		if v, ok := extractLooseStringField(trimmed, "patch"); ok {
+			out["diff"] = v
+		}
+	}
+	if _, exists := out["diff"]; !exists {
+		if v, ok := extractLooseStringField(trimmed, "unified_diff"); ok {
+			out["diff"] = v
+		}
+	}
+	if v, ok := extractLooseBoolField(trimmed, "apply"); ok {
+		out["apply"] = v
+	}
+	if v, ok := extractLooseBoolField(trimmed, "dry_run"); ok {
+		out["dry_run"] = v
+	}
+	if v, ok := extractLooseBoolField(trimmed, "overwrite"); ok {
+		out["overwrite"] = v
+	}
+	if v, ok := extractLooseBoolField(trimmed, "create_dirs"); ok {
+		out["create_dirs"] = v
+	}
+
+	if len(out) == 0 {
+		return nil, false
+	}
+	return out, true
+}
+
+func extractLooseStringField(payload, key string) (string, bool) {
+	lower := strings.ToLower(payload)
+	needle := strings.ToLower(key)
+	idx := strings.Index(lower, needle)
+	if idx < 0 {
+		return "", false
+	}
+
+	segment := payload[idx+len(needle):]
+	sep := strings.IndexAny(segment, ":=")
+	if sep < 0 {
+		return "", false
+	}
+	rest := strings.TrimSpace(segment[sep+1:])
+	if rest == "" {
+		return "", false
+	}
+
+	if rest[0] == '"' || rest[0] == '\'' {
+		quote := rest[0]
+		var b strings.Builder
+		escaped := false
+		for i := 1; i < len(rest); i++ {
+			c := rest[i]
+			if escaped {
+				switch c {
+				case 'n':
+					b.WriteByte('\n')
+				case 't':
+					b.WriteByte('\t')
+				case 'r':
+					b.WriteByte('\r')
+				case '\\':
+					b.WriteByte('\\')
+				case '"':
+					b.WriteByte('"')
+				case '\'':
+					b.WriteByte('\'')
+				default:
+					b.WriteByte(c)
+				}
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == quote {
+				value := strings.TrimSpace(b.String())
+				if value == "" {
+					return "", false
+				}
+				return value, true
+			}
+			b.WriteByte(c)
+		}
+		value := strings.TrimSpace(b.String())
+		if value == "" {
+			return "", false
+		}
+		return strings.TrimRight(value, ",}"), true
+	}
+
+	end := len(rest)
+	if cut := strings.IndexAny(rest, ",}\n\r"); cut >= 0 {
+		end = cut
+	}
+	value := strings.TrimSpace(rest[:end])
+	value = strings.Trim(value, `"'`)
+	if value == "" {
+		return "", false
+	}
+	return value, true
+}
+
+func extractLooseBoolField(payload, key string) (bool, bool) {
+	v, ok := extractLooseStringField(payload, key)
+	if !ok {
+		return false, false
+	}
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "true", "1", "yes", "y":
+		return true, true
+	case "false", "0", "no", "n":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+func canonicalizeToolArgs(toolName string, raw json.RawMessage, promptHint, _ string) (json.RawMessage, error) {
+	switch toolName {
+	case "write_file":
+		return canonicalizeWriteFileArgs(raw, promptHint)
+	case "apply_patch":
+		return canonicalizeApplyPatchArgs(raw)
+	default:
+		return raw, nil
+	}
+}
+
+func canonicalizeWriteFileArgs(raw json.RawMessage, promptHint string) (json.RawMessage, error) {
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return nil, fmt.Errorf("decode write_file args: %w", err)
+	}
+
+	path := firstStringValue(obj, "path", "file_path", "filepath", "file", "target_path", "target", "name", "filename", "output", "output_path")
+	if path == "" {
+		if inferred, ok := inferPathFromPrompt(promptHint); ok {
+			path = inferred
+		}
+	}
+	content, contentFound := firstRawStringValue(obj, "content", "text", "body", "data")
+	overwrite, overwriteFound := firstBoolValue(obj, "overwrite", "force", "replace")
+	createDirs, createDirsFound := firstBoolValue(obj, "create_dirs", "mkdir", "make_dirs")
+
+	if path != "" {
+		obj["path"] = path
+	}
+	if contentFound {
+		obj["content"] = content
+	}
+	if overwriteFound {
+		obj["overwrite"] = overwrite
+	}
+	if createDirsFound {
+		obj["create_dirs"] = createDirs
+	}
+
+	delete(obj, "file_path")
+	delete(obj, "filepath")
+	delete(obj, "file")
+	delete(obj, "target_path")
+	delete(obj, "target")
+	delete(obj, "name")
+	delete(obj, "filename")
+	delete(obj, "output")
+	delete(obj, "output_path")
+	delete(obj, "text")
+	delete(obj, "body")
+	delete(obj, "data")
+	delete(obj, "force")
+	delete(obj, "replace")
+	delete(obj, "mkdir")
+	delete(obj, "make_dirs")
+
+	rebuilt, err := json.Marshal(obj)
+	if err != nil {
+		return nil, fmt.Errorf("encode canonical write_file args: %w", err)
+	}
+	return json.RawMessage(rebuilt), nil
+}
+
+func canonicalizeApplyPatchArgs(raw json.RawMessage) (json.RawMessage, error) {
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return nil, fmt.Errorf("decode apply_patch args: %w", err)
+	}
+
+	diff, diffFound := firstStringOrLinesValue(
+		obj,
+		"diff",
+		"patch",
+		"unified_diff",
+		"udiff",
+		"unidiff",
+		"changes",
+		"diff_text",
+	)
+	apply, applyFound := firstBoolValue(obj, "apply", "commit", "execute", "write")
+	dryRun, dryRunFound := firstBoolValue(obj, "dry_run", "dryrun", "preview", "validate_only")
+
+	path := firstStringValue(obj, "path", "file_path", "filepath", "file", "target_path", "target", "name", "filename")
+	content, contentFound := firstRawStringValue(obj, "content", "text", "body", "data", "new_content", "replacement")
+
+	if diffFound {
+		obj["diff"] = diff
+	}
+	if applyFound {
+		obj["apply"] = apply
+	}
+	if !applyFound && !dryRunFound {
+		// Default apply_patch to apply mode unless explicitly preview-only.
+		// Runtime still gates actual write behind patch confirmation.
+		obj["apply"] = true
+	}
+	if dryRunFound {
+		obj["dry_run"] = dryRun
+	}
+	if path != "" {
+		obj["path"] = path
+	}
+	if contentFound {
+		obj["content"] = content
+	}
+
+	delete(obj, "patch")
+	delete(obj, "unified_diff")
+	delete(obj, "udiff")
+	delete(obj, "unidiff")
+	delete(obj, "changes")
+	delete(obj, "diff_text")
+	delete(obj, "commit")
+	delete(obj, "execute")
+	delete(obj, "write")
+	delete(obj, "dryrun")
+	delete(obj, "preview")
+	delete(obj, "validate_only")
+	delete(obj, "file_path")
+	delete(obj, "filepath")
+	delete(obj, "file")
+	delete(obj, "target_path")
+	delete(obj, "target")
+	delete(obj, "name")
+	delete(obj, "filename")
+	delete(obj, "text")
+	delete(obj, "body")
+	delete(obj, "data")
+	delete(obj, "new_content")
+	delete(obj, "replacement")
+
+	rebuilt, err := json.Marshal(obj)
+	if err != nil {
+		return nil, fmt.Errorf("encode canonical apply_patch args: %w", err)
+	}
+	return json.RawMessage(rebuilt), nil
+}
+
+var (
+	quotedPathPattern   = regexp.MustCompile(`["'` + "`" + `]([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.[A-Za-z0-9]{1,12})["'` + "`" + `]`)
+	unquotedPathPattern = regexp.MustCompile(`(?:^|[\s(])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.[A-Za-z0-9]{1,12})(?:$|[\s),.;:])`)
+)
+
+func inferPathFromPrompt(prompt string) (string, bool) {
+	prompt = strings.TrimSpace(prompt)
+	if prompt == "" {
+		return "", false
+	}
+	if m := quotedPathPattern.FindStringSubmatch(prompt); len(m) > 1 {
+		if p := normalizeCandidatePath(m[1]); p != "" {
+			return p, true
+		}
+	}
+	matches := unquotedPathPattern.FindAllStringSubmatch(prompt, -1)
+	for _, m := range matches {
+		if len(m) < 2 {
+			continue
+		}
+		if p := normalizeCandidatePath(m[1]); p != "" {
+			return p, true
+		}
+	}
+	return "", false
+}
+
+func normalizeCandidatePath(path string) string {
+	path = strings.TrimSpace(path)
+	path = strings.Trim(path, `"'`+"`")
+	if path == "" {
+		return ""
+	}
+	if strings.Contains(path, "://") || strings.HasPrefix(path, "/") || strings.HasPrefix(path, "~") {
+		return ""
+	}
+	path = strings.Trim(path, ",.;:)")
+	if path == "" || strings.Contains(path, `\`) {
+		return ""
+	}
+	return path
+}
+
+func firstStringValue(obj map[string]any, keys ...string) string {
+	for _, k := range keys {
+		v, ok := obj[k]
+		if !ok {
+			continue
+		}
+		if s, ok := v.(string); ok {
+			s = strings.TrimSpace(s)
+			if s != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+func firstRawStringValue(obj map[string]any, keys ...string) (string, bool) {
+	for _, k := range keys {
+		v, ok := obj[k]
+		if !ok {
+			continue
+		}
+		if s, ok := v.(string); ok {
+			return s, true
+		}
+	}
+	return "", false
+}
+
+func firstStringOrLinesValue(obj map[string]any, keys ...string) (string, bool) {
+	for _, k := range keys {
+		v, ok := obj[k]
+		if !ok {
+			continue
+		}
+		switch t := v.(type) {
+		case string:
+			return t, true
+		case []any:
+			lines := make([]string, 0, len(t))
+			allStrings := true
+			for _, raw := range t {
+				s, ok := raw.(string)
+				if !ok {
+					allStrings = false
+					break
+				}
+				lines = append(lines, s)
+			}
+			if allStrings {
+				return strings.Join(lines, "\n"), true
+			}
+		}
+	}
+	return "", false
+}
+
+func firstBoolValue(obj map[string]any, keys ...string) (bool, bool) {
+	for _, k := range keys {
+		v, ok := obj[k]
+		if !ok {
+			continue
+		}
+		switch t := v.(type) {
+		case bool:
+			return t, true
+		case string:
+			switch strings.ToLower(strings.TrimSpace(t)) {
+			case "true", "1", "yes", "y":
+				return true, true
+			case "false", "0", "no", "n":
+				return false, true
+			}
+		}
+	}
+	return false, false
+}

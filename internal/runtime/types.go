@@ -1,0 +1,166 @@
+package runtime
+
+import (
+	"errors"
+	"time"
+
+	"autopilot/internal/agents"
+	"autopilot/internal/logging"
+	"autopilot/internal/models"
+	"autopilot/internal/tools"
+)
+
+// EventType represents the kind of update emitted by the runtime for the TUI.
+type EventType string
+
+const (
+	EventTypeToken        EventType = "token"
+	EventTypeEnvelope     EventType = "envelope"
+	EventTypeTool         EventType = "tool"
+	EventTypeToolConfirm  EventType = "tool_confirm"
+	EventTypeModel        EventType = "model"
+	EventTypePatchPreview EventType = "patch_preview"
+	EventTypeAgentSwitch  EventType = "agent_switch"
+	EventTypeStatus       EventType = "status"
+	EventTypeError        EventType = "error"
+	EventTypeDone         EventType = "done"
+)
+
+// Event is a high-level runtime notification consumed by the TUI.
+type Event struct {
+	Type          EventType
+	AgentID       string
+	Token         string
+	Content       string
+	ModelProvider string
+	ModelName     string
+	Step          int
+	Envelope      *ParsedEnvelope
+	ToolName      string
+	ConfirmID     string
+	PatchID       string
+	PatchPreview  any
+	Message       string
+	Err           error
+}
+
+// PatchDecision captures user approval/rejection for a pending patch.
+type PatchDecision struct {
+	ID      string
+	Approve bool
+}
+
+// ToolApproval captures user approval/rejection for a sensitive tool call.
+type ToolApproval struct {
+	ID      string
+	Tool    string
+	Approve bool
+}
+
+// Options defines runtime defaults and limits.
+type Options struct {
+	DefaultAgentID        string
+	DefaultModelChain     []agents.ModelTarget
+	DefaultMaxSteps       int
+	DefaultStepTimeout    time.Duration
+	ModelTemperature      float32
+	FirstTokenTimeout     time.Duration
+	ProviderStrikeLimit   int
+	MaxToolCalls          int
+	ToolMinInterval       time.Duration
+	MaxRepeatDelegations  int
+	MaxRepeatedToolErrors int
+	MaxDelegateDepth      int
+	PatchConfirmTimeout   time.Duration
+	ToolConfirmTimeout    time.Duration
+	SensitiveTools        []string
+	Logger                *logging.Logger
+}
+
+// SessionParams control behavior of one user interaction.
+type SessionParams struct {
+	UserInput      string
+	AgentID        string
+	Workspace      string
+	History        []models.Message
+	PatchDecisions <-chan PatchDecision
+	ToolApprovals  <-chan ToolApproval
+	AutoRoute      bool
+	AutoReflect    bool
+	// DisableDelegation blocks delegate_agent tool execution for this session.
+	DisableDelegation bool
+}
+
+// Runtime owns orchestration over model clients and tools.
+type Runtime struct {
+	router                *models.Router
+	tools                 *tools.Registry
+	agents                map[string]agents.Spec
+	repoRoot              string
+	defaultAgentID        string
+	defaultModelChain     []agents.ModelTarget
+	defaultMaxSteps       int
+	defaultStepTimeout    time.Duration
+	modelTemperature      float32
+	firstTokenTimeout     time.Duration
+	providerStrikeLimit   int
+	maxToolCalls          int
+	toolMinInterval       time.Duration
+	maxRepeatDelegations  int
+	maxRepeatedToolErrors int
+	maxDelegateDepth      int
+	patchConfirmTimeout   time.Duration
+	toolConfirmTimeout    time.Duration
+	sensitiveTools        map[string]struct{}
+	logger                *logging.Logger
+}
+
+type loopParams struct {
+	AgentID           string
+	Prompt            string
+	Depth             int
+	LoopID            string
+	WorkspaceRel      string
+	WorkspaceRoot     string
+	History           []models.Message
+	PatchDecisions    <-chan PatchDecision
+	ToolApprovals     <-chan ToolApproval
+	AutoReflect       bool
+	DisableDelegation bool
+	State             *sessionState
+}
+
+type loopResult struct {
+	FinalContent   string
+	WriteSucceeded bool
+}
+
+type delegateAgentArgs struct {
+	AgentID string `json:"agent_id"`
+	Prompt  string `json:"prompt"`
+}
+
+type sessionState struct {
+	Strikes               map[string]int
+	SkipNotified          map[string]bool
+	DelegateAttempts      map[string]int
+	DelegateFailures      map[string]string
+	DelegateResults       map[string]loopResult
+	DelegateSuccessInLoop map[string]loopResult
+	LastToolError         map[string]string
+	ToolErrorCounts       map[string]int
+	WriteConflicts        map[string]int
+	LastWriteAttempt      map[string]writeAttempt
+	ModelSuccesses        map[string]int
+	ToolCallsTotal        int
+	LastToolCallAt        time.Time
+	NextLoopID            int64
+}
+
+type writeAttempt struct {
+	Path    string
+	Content string
+}
+
+var errDelegateLoopDetected = errors.New("delegate loop detected")
+var errRepeatedToolLoopDetected = errors.New("repeated tool failure loop detected")

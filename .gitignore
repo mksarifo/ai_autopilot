@@ -1,0 +1,8 @@
+.idea
+cmd/autopilot/autopilot.yaml
+.gocache
+agenttui.yaml
+agenttui.log
+autopilot.yaml
+autopilot.log
+sandbox
