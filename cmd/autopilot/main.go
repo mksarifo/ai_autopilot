@@ -44,11 +44,17 @@ func main() {
 		fatalf("failed to apply env from configuration: %v", err)
 	}
 
-	logger, logFile, logPath, err := setupLogger(root.Path, cfg)
+	logger, logFiles, logPath, err := setupLogger(root.Path, cfg)
 	if err != nil {
 		fatalf("failed to initialize file logger: %v", err)
 	}
-	defer logFile.Close()
+	defer func() {
+		for _, f := range logFiles {
+			if f != nil {
+				_ = f.Close()
+			}
+		}
+	}()
 	appLogger = logger
 	appLogger.Infow(
 		"startup",
@@ -204,7 +210,7 @@ func registerTools(cfg *config.Config) (*tools.Registry, error) {
 	return reg, nil
 }
 
-func setupLogger(repoRoot string, cfg *config.Config) (*logging.Logger, *os.File, string, error) {
+func setupLogger(repoRoot string, cfg *config.Config) (*logging.Logger, []*os.File, string, error) {
 	logPath := strings.TrimSpace(cfg.Logging.File)
 	if logPath == "" {
 		logPath = "autopilot.log"
@@ -220,14 +226,87 @@ func setupLogger(repoRoot string, cfg *config.Config) (*logging.Logger, *os.File
 	if err != nil {
 		return nil, nil, "", fmt.Errorf("open log file %s: %w", logPath, err)
 	}
+	files := []*os.File{logFile}
 	level, err := logging.ParseLevel(cfg.Logging.Level)
 	if err != nil {
-		logFile.Close()
+		_ = logFile.Close()
 		return nil, nil, "", err
 	}
 	base := stdlog.New(logFile, "", stdlog.LstdFlags|stdlog.Lmicroseconds)
 	logger := logging.New(base, level)
-	return logger, logFile, logPath, nil
+	if level == logging.LevelDebug {
+		chatPath := siblingLogPath(logPath, "chat")
+		toolPath := siblingLogPath(logPath, "tools")
+		chatFile, chatErr := os.OpenFile(chatPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		if chatErr != nil {
+			for _, f := range files {
+				_ = f.Close()
+			}
+			return nil, nil, "", fmt.Errorf("open chat debug log file %s: %w", chatPath, chatErr)
+		}
+		toolFile, toolErr := os.OpenFile(toolPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		if toolErr != nil {
+			_ = chatFile.Close()
+			for _, f := range files {
+				_ = f.Close()
+			}
+			return nil, nil, "", fmt.Errorf("open tools debug log file %s: %w", toolPath, toolErr)
+		}
+		files = append(files, chatFile, toolFile)
+		chatBase := stdlog.New(chatFile, "", stdlog.LstdFlags|stdlog.Lmicroseconds)
+		toolBase := stdlog.New(toolFile, "", stdlog.LstdFlags|stdlog.Lmicroseconds)
+		logger.AddMirror(chatBase, isChatDebugLog)
+		logger.AddMirror(toolBase, isToolDebugLog)
+		logger.Infow("debug_split_logs_enabled", logging.F("chat_log_file", chatPath), logging.F("tools_log_file", toolPath))
+	}
+	return logger, files, logPath, nil
+}
+
+func siblingLogPath(logPath, suffix string) string {
+	ext := filepath.Ext(logPath)
+	base := strings.TrimSuffix(logPath, ext)
+	if ext == "" {
+		return base + "." + suffix + ".log"
+	}
+	return base + "." + suffix + ext
+}
+
+func isChatDebugLog(level logging.Level, msg string, fields []logging.Field) bool {
+	if level != logging.LevelDebug {
+		return false
+	}
+	msg = strings.TrimSpace(strings.ToLower(msg))
+	switch {
+	case strings.HasPrefix(msg, "chat_"),
+		strings.HasPrefix(msg, "submit_"),
+		strings.HasPrefix(msg, "runtime_"),
+		strings.HasPrefix(msg, "session_"),
+		strings.HasPrefix(msg, "spec_"):
+		return true
+	}
+	for _, field := range fields {
+		if strings.EqualFold(strings.TrimSpace(field.Key), "component") && strings.EqualFold(fmt.Sprint(field.Value), "tui") {
+			return true
+		}
+	}
+	return false
+}
+
+func isToolDebugLog(level logging.Level, msg string, fields []logging.Field) bool {
+	if level != logging.LevelDebug {
+		return false
+	}
+	msgLower := strings.TrimSpace(strings.ToLower(msg))
+	if strings.Contains(msgLower, "tool") || strings.Contains(msgLower, "patch") {
+		return true
+	}
+	for _, field := range fields {
+		key := strings.ToLower(strings.TrimSpace(field.Key))
+		if key == "tool" || strings.Contains(key, "tool") {
+			return true
+		}
+	}
+	return false
 }
 
 func fatalf(format string, args ...any) {

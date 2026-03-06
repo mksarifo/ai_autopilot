@@ -173,6 +173,60 @@ func TestNormalizeToolCallArgs_SalvagesBrokenApplyPatchJSONWrapper(t *testing.T)
 	}
 }
 
+func TestNormalizeToolCallArgsForTool_WriteFileRawMarkdownFallback(t *testing.T) {
+	raw := json.RawMessage(`{"json":"# Requirements Document\n\n## Introduction\n..."}`)
+	got, err := normalizeToolCallArgsForTool("write_file", raw)
+	if err != nil {
+		t.Fatalf("normalizeToolCallArgsForTool: %v", err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(got, &obj); err != nil {
+		t.Fatalf("unmarshal normalized: %v", err)
+	}
+	content, _ := obj["content"].(string)
+	if !strings.Contains(content, "# Requirements Document") {
+		t.Fatalf("unexpected content fallback: %#v", obj["content"])
+	}
+}
+
+func TestEnforceWriteScope_BlocksPathOutsidePrefix(t *testing.T) {
+	args := json.RawMessage(`{"path":"prompts/autopilot_spec.txt","content":"x"}`)
+	err := enforceWriteScope("write_file", args, []string{".autopilot/specs/demo"})
+	if err == nil {
+		t.Fatalf("expected write scope error")
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "outside allowed write scope") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestAlignToolArgsToWriteScope_WriteFileAutopilotAlias(t *testing.T) {
+	raw := json.RawMessage(`{"path":"autopilot/specs/demo/requirements.md","content":"# Requirements Document"}`)
+	got, changed, err := alignToolArgsToWriteScope("write_file", raw, []string{".autopilot/specs/demo"})
+	if err != nil {
+		t.Fatalf("alignToolArgsToWriteScope: %v", err)
+	}
+	if !changed {
+		t.Fatalf("expected path alignment change")
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(got, &obj); err != nil {
+		t.Fatalf("unmarshal aligned args: %v", err)
+	}
+	if obj["path"] != ".autopilot/specs/demo/requirements.md" {
+		t.Fatalf("unexpected aligned path: %#v", obj["path"])
+	}
+	if obj["overwrite"] != true {
+		t.Fatalf("expected overwrite=true in aligned args, got %#v", obj["overwrite"])
+	}
+	if obj["create_dirs"] != true {
+		t.Fatalf("expected create_dirs=true in aligned args, got %#v", obj["create_dirs"])
+	}
+	if err := enforceWriteScope("write_file", got, []string{".autopilot/specs/demo"}); err != nil {
+		t.Fatalf("aligned args should pass scope enforcement: %v", err)
+	}
+}
+
 func TestCanonicalizeWriteFileArgs_AcceptsSynonyms(t *testing.T) {
 	raw := json.RawMessage(`{"file_path":"sandbox/maintenance.html","text":"<h1>x</h1>","force":"true","mkdir":"1"}`)
 	got, err := canonicalizeToolArgs("write_file", raw, "", "")
@@ -194,6 +248,21 @@ func TestCanonicalizeWriteFileArgs_AcceptsSynonyms(t *testing.T) {
 	}
 	if obj["create_dirs"] != true {
 		t.Fatalf("unexpected create_dirs: %#v", obj["create_dirs"])
+	}
+}
+
+func TestCanonicalizeReadFileArgs_AcceptsSynonyms(t *testing.T) {
+	raw := json.RawMessage(`{"file_path":"sandbox/main.go","offset":10,"limit":20}`)
+	got, err := canonicalizeToolArgs("read_file", raw, "", "")
+	if err != nil {
+		t.Fatalf("canonicalizeToolArgs: %v", err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(got, &obj); err != nil {
+		t.Fatalf("unmarshal canonical args: %v", err)
+	}
+	if obj["path"] != "sandbox/main.go" {
+		t.Fatalf("unexpected path: %#v", obj["path"])
 	}
 }
 
@@ -777,6 +846,150 @@ func TestRunSession_DisableDelegationBlocksDelegateTool(t *testing.T) {
 	}
 	if !sawDisabledHint {
 		t.Fatalf("expected disabled delegation status hint")
+	}
+}
+
+func TestRunSession_DisableToolsBlocksAnyToolCall(t *testing.T) {
+	client := &scriptedClient{responses: []string{
+		mustJSON(t, map[string]any{
+			"type": "tool_call",
+			"id":   "call_1",
+			"name": "dummy_tool",
+			"args": map[string]any{},
+		}),
+	}}
+
+	router := models.NewRouter()
+	router.AddClient(client)
+
+	reg := tools.NewRegistry()
+	if err := reg.Register(dummyTool{}); err != nil {
+		t.Fatalf("register dummy tool: %v", err)
+	}
+
+	rt := New(router, reg, map[string]agents.Spec{
+		agents.AgentOrchestrator: {
+			ID:           agents.AgentOrchestrator,
+			SystemPrompt: "orchestrate",
+			AllowedTools: []string{"dummy_tool"},
+			ModelChain:   []agents.ModelTarget{{Provider: "fake", Model: "m1"}},
+			MaxSteps:     3,
+			StepTimeout:  5 * time.Second,
+		},
+	}, ".", Options{DefaultAgentID: agents.AgentOrchestrator})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	events, err := rt.RunSession(ctx, SessionParams{
+		UserInput:      "clarify request",
+		DisableTools:   true,
+		AutoReflect:    false,
+		AutoRoute:      false,
+		History:        nil,
+		PatchDecisions: nil,
+	})
+	if err != nil {
+		t.Fatalf("RunSession: %v", err)
+	}
+
+	var (
+		sawDone        bool
+		sawError       bool
+		sawDisableHint bool
+	)
+	for ev := range events {
+		switch ev.Type {
+		case EventTypeDone:
+			sawDone = true
+		case EventTypeError:
+			sawError = true
+			if ev.Err == nil || !strings.Contains(strings.ToLower(ev.Err.Error()), "tools are disabled for this workflow") {
+				t.Fatalf("unexpected runtime error: %v", ev.Err)
+			}
+		case EventTypeStatus:
+			if strings.Contains(strings.ToLower(ev.Message), "tools are disabled for this workflow") {
+				sawDisableHint = true
+			}
+		}
+	}
+	if sawDone {
+		t.Fatalf("did not expect done event")
+	}
+	if !sawError {
+		t.Fatalf("expected runtime error for disabled tools")
+	}
+	if !sawDisableHint {
+		t.Fatalf("expected disabled tools status hint")
+	}
+}
+
+func TestRunSession_NormalizesMisclassifiedFinalToolCall(t *testing.T) {
+	client := &scriptedClient{responses: []string{
+		mustJSON(t, map[string]any{
+			"type": "tool_call",
+			"id":   "call_1",
+			"name": "final",
+			"args": map[string]any{
+				"content": "clarification summary",
+			},
+		}),
+	}}
+
+	router := models.NewRouter()
+	router.AddClient(client)
+
+	rt := New(router, tools.NewRegistry(), map[string]agents.Spec{
+		agents.AgentOrchestrator: {
+			ID:           agents.AgentOrchestrator,
+			SystemPrompt: "orchestrate",
+			AllowedTools: []string{"project_tree", "read_file", "delegate_agent"},
+			ModelChain:   []agents.ModelTarget{{Provider: "fake", Model: "m1"}},
+			MaxSteps:     3,
+			StepTimeout:  5 * time.Second,
+		},
+	}, ".", Options{DefaultAgentID: agents.AgentOrchestrator})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	events, err := rt.RunSession(ctx, SessionParams{
+		UserInput: "clarify request",
+	})
+	if err != nil {
+		t.Fatalf("RunSession: %v", err)
+	}
+
+	var (
+		sawDone             bool
+		doneContent         string
+		sawRuntimeError     bool
+		sawNormalizedStatus bool
+	)
+	for ev := range events {
+		switch ev.Type {
+		case EventTypeDone:
+			sawDone = true
+			doneContent = ev.Content
+		case EventTypeError:
+			sawRuntimeError = true
+		case EventTypeStatus:
+			if strings.Contains(strings.ToLower(ev.Message), "normalized tool_call(name=final)") {
+				sawNormalizedStatus = true
+			}
+		}
+	}
+	if sawRuntimeError {
+		t.Fatalf("did not expect runtime error")
+	}
+	if !sawDone {
+		t.Fatalf("expected done event")
+	}
+	if doneContent != "clarification summary" {
+		t.Fatalf("unexpected done content: %q", doneContent)
+	}
+	if !sawNormalizedStatus {
+		t.Fatalf("expected normalization status event")
 	}
 }
 

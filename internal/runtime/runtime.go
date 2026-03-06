@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -175,16 +176,18 @@ func (r *Runtime) RunSession(ctx context.Context, params SessionParams) (<-chan 
 			logging.F("prompt_len", len(params.UserInput)),
 		)
 		loopOut, err := r.runAgentLoop(ctx, loopParams{
-			AgentID:           agentID,
-			Prompt:            params.UserInput,
-			Depth:             0,
-			WorkspaceRel:      workspaceRel,
-			WorkspaceRoot:     workspaceRoot,
-			History:           sanitizeHistory(params.History),
-			PatchDecisions:    params.PatchDecisions,
-			ToolApprovals:     params.ToolApprovals,
-			AutoReflect:       params.AutoReflect,
-			DisableDelegation: params.DisableDelegation,
+			AgentID:            agentID,
+			Prompt:             params.UserInput,
+			Depth:              0,
+			WorkspaceRel:       workspaceRel,
+			WorkspaceRoot:      workspaceRoot,
+			History:            sanitizeHistory(params.History),
+			PatchDecisions:     params.PatchDecisions,
+			ToolApprovals:      params.ToolApprovals,
+			AutoReflect:        params.AutoReflect,
+			DisableDelegation:  params.DisableDelegation,
+			DisableTools:       params.DisableTools,
+			WriteScopePrefixes: sanitizeWriteScopePrefixes(params.WriteScopePrefixes),
 			State: &sessionState{
 				Strikes:               make(map[string]int),
 				SkipNotified:          make(map[string]bool),
@@ -200,12 +203,21 @@ func (r *Runtime) RunSession(ctx context.Context, params SessionParams) (<-chan 
 			},
 		}, events)
 		if err != nil {
-			r.logError(
-				"session_error",
-				logging.F("agent", agentID),
-				logging.F("workspace", workspaceRel),
-				logging.F("err", err),
-			)
+			if isExpectedWorkflowToolBlock(err) {
+				r.logWarn(
+					"session_tool_blocked",
+					logging.F("agent", agentID),
+					logging.F("workspace", workspaceRel),
+					logging.F("err", err),
+				)
+			} else {
+				r.logError(
+					"session_error",
+					logging.F("agent", agentID),
+					logging.F("workspace", workspaceRel),
+					logging.F("err", err),
+				)
+			}
 			events <- Event{Type: EventTypeError, AgentID: agentID, Err: err}
 			return
 		}
@@ -218,4 +230,49 @@ func (r *Runtime) RunSession(ctx context.Context, params SessionParams) (<-chan 
 	}()
 
 	return events, nil
+}
+
+func sanitizeWriteScopePrefixes(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	seen := make(map[string]struct{}, len(in))
+	for _, raw := range in {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		p = filepath.ToSlash(filepath.Clean(p))
+		p = strings.TrimPrefix(p, "./")
+		p = strings.Trim(p, "/")
+		if p == "" || p == "." {
+			// "." means unrestricted; drop all explicit prefixes.
+			return nil
+		}
+		if strings.HasPrefix(p, "../") || strings.Contains(p, "/../") {
+			continue
+		}
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func isExpectedWorkflowToolBlock(err error) bool {
+	if err == nil {
+		return false
+	}
+	code, ok := ErrorCodeOf(err)
+	if !ok || code != ErrorCodeToolNotAllowed {
+		return false
+	}
+	msg := strings.ToLower(strings.TrimSpace(err.Error()))
+	return strings.Contains(msg, "tools are disabled for this workflow")
 }

@@ -138,14 +138,15 @@ type model struct {
 	openToolByAgentCallID map[string][]string
 	delegateParentByDepth map[int]string
 
-	slashOpen     bool
-	slashQuery    string
-	slashSelected int
-	slashMatches  []CommandDef
-	slashError    string
-	agentIDs      []string
-	specCtl       *specflow.Controller
-	specState     specflow.State
+	slashOpen          bool
+	slashQuery         string
+	slashSelected      int
+	slashMatches       []CommandDef
+	slashError         string
+	agentIDs           []string
+	specCtl            *specflow.Controller
+	specState          specflow.State
+	lastSpecGateNotice string
 }
 
 var spinnerFrames = []string{"|", "/", "-", "\\"}
@@ -271,6 +272,7 @@ func Run(rt *runtime.Runtime, opts Options) error {
 	}
 	m.refreshSpecState()
 	m.applyStartupHealth()
+	m.syncSpecGateNotice()
 
 	if opts.Logger != nil {
 		opts.Logger.Infow(
@@ -464,13 +466,30 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.refreshSpecState()
 			if m.specCtl != nil {
 				switch {
+				case m.specState.AwaitingClarificationQA:
+					if m.running {
+						m.status = "Running"
+						m.messages = append(m.messages, chatMessage{
+							Role:    "system",
+							Content: "A response is still running. Wait for completion before answering clarification questions.",
+						})
+						return m, nil
+					}
+					return m, m.startSpecFeedback(query)
 				case m.specState.AwaitingApproval:
-					m.messages = append(m.messages, chatMessage{Role: "system", Content: "Spec review is pending. Press Y to approve or N to request changes."})
-					m.status = "Spec approval pending"
-					return m, nil
+					if m.running {
+						m.status = "Running"
+						m.messages = append(m.messages, chatMessage{
+							Role:    "system",
+							Content: "A response is still running. Wait for completion before sending spec review feedback.",
+						})
+						return m, nil
+					}
+					// Allow direct typed feedback while approval is pending.
+					// This avoids forcing a separate "N" key press first.
+					return m, m.startSpecFeedback(query)
 				case m.specState.AwaitingStartConfirmation:
-					m.messages = append(m.messages, chatMessage{Role: "system", Content: "Spec is ready to execute. Press Y to start development or N to keep it paused."})
-					m.status = "Spec start pending"
+					m.syncSpecGateNotice()
 					return m, nil
 				case m.specState.AwaitingFeedback:
 					if m.running {
@@ -612,11 +631,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.appendTool("status: " + ev.Message)
 			if strings.HasPrefix(strings.TrimSpace(ev.Message), "[spec ") {
 				m.messages = append(m.messages, chatMessage{Role: "system", Content: ev.Message})
+				m.syncSpecGateNotice()
 			}
 
 		case runtime.EventTypeError:
 			m.running = false
 			m.totalTokens += m.outputTokens
+			m.outputTokens = 0
 			if m.pendingUser != "" {
 				m.pushHistory(models.Message{Role: models.RoleUser, Content: m.pendingUser})
 			}
@@ -631,23 +652,22 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.input.Placeholder = "Ask the agent..."
 			m.cancel = nil
 			m.pendingUser = ""
+			m.syncSpecGateNotice()
 			m.logError(
 				"runtime_error",
 				logging.F("agent", fallbackAgent(ev.AgentID, m.opts.DefaultAgentID)),
 				logging.F("workspace", m.workspaceRel),
 				logging.F("err", ev.Err),
 			)
-			return m, nil
+			return m, listenForRuntime(m.events)
 
 		case runtime.EventTypeDone:
-			m.running = false
 			m.totalTokens += m.outputTokens
-			m.status = "Idle"
+			m.outputTokens = 0
 			m.streamMsgIdx = -1
 			m.rawStream = ""
 			m.pendingConfirmID = ""
 			m.pendingConfirmTool = ""
-			m.input.Placeholder = "Ask the agent..."
 			if m.pendingUser != "" {
 				m.pushHistory(models.Message{Role: models.RoleUser, Content: m.pendingUser})
 			}
@@ -659,16 +679,24 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.pushHistory(models.Message{Role: models.RoleAssistant, Content: finalContent})
 			}
 			m.pendingUser = ""
-			m.cancel = nil
+			m.syncSpecGateNotice()
 			if ev.Content != "" && ev.Content != m.lastFinal {
 				m.messages = append(m.messages, chatMessage{Role: "assistant", AgentID: fallbackAgent(ev.AgentID, m.opts.DefaultAgentID), Content: ev.Content})
+			}
+			if finalContent != "" {
+				m.logDebug(
+					"chat_assistant",
+					logging.F("agent", fallbackAgent(ev.AgentID, m.opts.DefaultAgentID)),
+					logging.F("workspace", m.workspaceRel),
+					logging.F("content", finalContent),
+				)
 			}
 			m.logInfo(
 				"runtime_done",
 				logging.F("agent", fallbackAgent(ev.AgentID, m.opts.DefaultAgentID)),
 				logging.F("workspace", m.workspaceRel),
 			)
-			return m, nil
+			return m, listenForRuntime(m.events)
 		}
 		return m, listenForRuntime(m.events)
 
@@ -682,6 +710,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.input.Placeholder = "Ask the agent..."
 		m.pendingUser = ""
 		m.cancel = nil
+		m.syncSpecGateNotice()
 		return m, nil
 	}
 
@@ -841,6 +870,18 @@ func (m model) stateLabel() string {
 	if m.pendingConfirmID != "" {
 		return "awaiting_tool_confirm"
 	}
+	if m.specCtl != nil {
+		switch {
+		case m.specState.AwaitingClarificationQA:
+			return "awaiting_clarification_answer"
+		case m.specState.AwaitingApproval:
+			return "awaiting_spec_review"
+		case m.specState.AwaitingStartConfirmation:
+			return "awaiting_spec_start"
+		case m.specState.AwaitingFeedback:
+			return "awaiting_spec_feedback"
+		}
+	}
 	return "idle"
 }
 
@@ -854,6 +895,23 @@ func (m model) statusLine() string {
 			toolName = "change"
 		}
 		return fmt.Sprintf("%s %s pending (y/n)", toolName, m.pendingConfirmID)
+	}
+	if m.specCtl != nil {
+		switch {
+		case m.specState.AwaitingClarificationQA:
+			idx := m.specState.ClarificationQuestionIdx + 1
+			total := len(m.specState.ClarificationQuestions)
+			if total <= 0 {
+				return "Clarification answer pending"
+			}
+			return fmt.Sprintf("Clarification question pending (%d/%d)", idx, total)
+		case m.specState.AwaitingApproval:
+			return reviewPendingStatusForPhase(m.specState.Phase)
+		case m.specState.AwaitingStartConfirmation:
+			return "Spec ready to execute (press Y to start / N to pause)"
+		case m.specState.AwaitingFeedback:
+			return "Spec awaiting feedback (submit revision notes)"
+		}
 	}
 	if m.slashError != "" {
 		return m.slashError
@@ -899,6 +957,22 @@ func (m model) renderTopBar(width int) string {
 		parts = append(parts, badgeWarnStyle.Render("changes allow_all"))
 	} else {
 		parts = append(parts, badgeInfoStyle.Render("changes confirm"))
+	}
+	if m.specCtl != nil {
+		switch {
+		case m.specState.AwaitingClarificationQA:
+			idx := clamp(m.specState.ClarificationQuestionIdx+1, 1, max(1, len(m.specState.ClarificationQuestions)))
+			total := max(1, len(m.specState.ClarificationQuestions))
+			parts = append(parts, badgeWarnStyle.Render(fmt.Sprintf("clarify q %d/%d", idx, total)))
+		case m.specState.AwaitingApproval:
+			parts = append(parts, badgeWarnStyle.Render(reviewBadgeForPhase(m.specState.Phase)))
+		case m.specState.AwaitingStartConfirmation:
+			parts = append(parts, badgeWarnStyle.Render("spec start y/n"))
+		case m.specState.AwaitingFeedback:
+			parts = append(parts, badgeInfoStyle.Render("spec feedback"))
+		case m.specState.Phase == specflow.PhaseExecuting:
+			parts = append(parts, badgeRunStyle.Render("spec executing"))
+		}
 	}
 	if m.healthDegraded {
 		parts = append(parts, badgeDangerStyle.Render("health degraded"))
@@ -1844,6 +1918,12 @@ func (m *model) startSession(query string) tea.Cmd {
 		logging.F("workspace", m.workspaceRel),
 		logging.F("prompt_len", len(query)),
 	)
+	m.logDebug(
+		"chat_user",
+		logging.F("agent", agentID),
+		logging.F("workspace", m.workspaceRel),
+		logging.F("content", query),
+	)
 
 	if m.cancel != nil {
 		m.cancel()
@@ -1951,6 +2031,132 @@ func (m *model) refreshSpecState() {
 	m.specState = st
 }
 
+func (m *model) syncSpecGateNotice() {
+	if m.specCtl == nil {
+		return
+	}
+	m.refreshSpecState()
+	key, msg, status, placeholder := m.specGateNotice()
+	if key == "" {
+		m.lastSpecGateNotice = ""
+		if m.pendingConfirmID == "" && !m.running {
+			m.input.Placeholder = "Ask the agent..."
+		}
+		return
+	}
+	if key != m.lastSpecGateNotice {
+		m.messages = append(m.messages, chatMessage{Role: "system", Content: msg})
+		m.lastSpecGateNotice = key
+	}
+	if m.pendingConfirmID == "" && !m.running {
+		m.status = status
+		if placeholder != "" {
+			m.input.Placeholder = placeholder
+		}
+	}
+}
+
+func (m *model) specGateNotice() (key, message, status, placeholder string) {
+	feature := strings.TrimSpace(m.specState.FeatureName)
+	phase := strings.TrimSpace(string(m.specState.Phase))
+	switch {
+	case m.specState.AwaitingClarificationQA:
+		total := len(m.specState.ClarificationQuestions)
+		idx := m.specState.ClarificationQuestionIdx
+		if idx < 0 {
+			idx = 0
+		}
+		if idx >= total && total > 0 {
+			idx = total - 1
+		}
+		question := ""
+		if total > 0 && idx >= 0 && idx < total {
+			question = strings.TrimSpace(m.specState.ClarificationQuestions[idx])
+		}
+		if question == "" {
+			question = "Provide the requested clarification details."
+		}
+		return "clarify_qa:" + feature + ":" + phase + ":" + fmt.Sprintf("%d", idx),
+			fmt.Sprintf("Clarification question %d/%d: %s", clamp(idx+1, 1, max(1, total)), max(1, total), question),
+			"Clarification answer pending",
+			"Answer clarification question and press Enter"
+	case m.specState.AwaitingApproval:
+		msg := reviewPendingNoticeForPhase(m.specState.Phase)
+		ph := "Spec review pending: type feedback, or press y/n"
+		switch m.specState.Phase {
+		case specflow.PhaseClarification:
+			ph = "Clarification review pending: type feedback, or press y/n"
+		case specflow.PhaseRequirements:
+			ph = "Requirements review pending: type feedback, or press y/n"
+		case specflow.PhaseDesign:
+			ph = "Design review pending: type feedback, or press y/n"
+		case specflow.PhaseTasks:
+			ph = "Tasks review pending: type feedback, or press y/n"
+		}
+		return "approval:" + feature + ":" + phase,
+			msg,
+			reviewPendingStatusForPhase(m.specState.Phase),
+			ph
+	case m.specState.AwaitingStartConfirmation:
+		return "start:" + feature + ":" + phase,
+			"Spec is ready to execute. Press Y to start development or N to keep it paused.",
+			"Spec start pending",
+			"Spec start pending: press y or n"
+	case m.specState.AwaitingFeedback:
+		return "feedback:" + feature + ":" + phase,
+			"Spec review rejected. Provide feedback in your next prompt.",
+			"Spec awaiting feedback",
+			"Provide spec feedback and press Enter..."
+	default:
+		return "", "", "", ""
+	}
+}
+
+func reviewPendingNoticeForPhase(phase specflow.Phase) string {
+	switch phase {
+	case specflow.PhaseRequirements:
+		return "Requirements review is pending. Press Y to approve, N to request changes, or type feedback directly and press Enter."
+	case specflow.PhaseDesign:
+		return "Design review is pending. Press Y to approve, N to request changes, or type feedback directly and press Enter."
+	case specflow.PhaseTasks:
+		return "Tasks review is pending. Press Y to approve, N to request changes, or type feedback directly and press Enter."
+	case specflow.PhaseClarification:
+		return "Clarification review is pending. Press Y to approve, N to request changes, or type feedback directly and press Enter."
+	default:
+		return "Spec review is pending. Press Y to approve, N to request changes, or type feedback directly and press Enter."
+	}
+}
+
+func reviewPendingStatusForPhase(phase specflow.Phase) string {
+	switch phase {
+	case specflow.PhaseRequirements:
+		return "Requirements review pending (press Y to approve / N to revise)"
+	case specflow.PhaseDesign:
+		return "Design review pending (press Y to approve / N to revise)"
+	case specflow.PhaseTasks:
+		return "Tasks review pending (press Y to approve / N to revise)"
+	case specflow.PhaseClarification:
+		return "Clarification review pending (press Y to approve / N to revise)"
+	default:
+		return "Spec review pending (press Y to approve / N to revise)"
+	}
+}
+
+func reviewBadgeForPhase(phase specflow.Phase) string {
+	switch phase {
+	case specflow.PhaseRequirements:
+		return "requirements review y/n"
+	case specflow.PhaseDesign:
+		return "design review y/n"
+	case specflow.PhaseTasks:
+		return "tasks review y/n"
+	case specflow.PhaseClarification:
+		return "clarification review y/n"
+	default:
+		return "spec review y/n"
+	}
+}
+
 func (m *model) executeSlashCommand(cmd ParsedCommand) tea.Cmd {
 	name := strings.ToLower(strings.TrimSpace(cmd.Name))
 	args := strings.TrimSpace(cmd.Args)
@@ -1991,8 +2197,18 @@ func (m *model) executeSlashCommand(cmd ParsedCommand) tea.Cmd {
 			m.refreshSpecState()
 			st := m.specState
 			m.messages = append(m.messages, chatMessage{Role: "system", Content: fmt.Sprintf(
-				"Spec status: phase=%s feature=%s armed=%t awaiting_approval=%t awaiting_feedback=%t awaiting_start=%t current_task=%s error=%s",
-				st.Phase, st.FeatureName, st.Armed, st.AwaitingApproval, st.AwaitingFeedback, st.AwaitingStartConfirmation, st.CurrentTaskID, st.LastError,
+				"Spec status: phase=%s feature=%s armed=%t awaiting_qa=%t awaiting_approval=%t awaiting_feedback=%t awaiting_start=%t question=%d/%d current_task=%s error=%s",
+				st.Phase,
+				st.FeatureName,
+				st.Armed,
+				st.AwaitingClarificationQA,
+				st.AwaitingApproval,
+				st.AwaitingFeedback,
+				st.AwaitingStartConfirmation,
+				clamp(st.ClarificationQuestionIdx+1, 1, max(1, len(st.ClarificationQuestions))),
+				max(1, len(st.ClarificationQuestions)),
+				st.CurrentTaskID,
+				st.LastError,
 			)})
 			m.status = "Spec status shown"
 			return nil
@@ -2244,6 +2460,12 @@ func (m *model) setAllowAllChangesForWorkspace(allow bool) {
 func (m model) logInfo(msg string, fields ...logging.Field) {
 	if m.opts.Logger != nil {
 		m.opts.Logger.Infow(msg, append([]logging.Field{logging.F("component", "tui")}, fields...)...)
+	}
+}
+
+func (m model) logDebug(msg string, fields ...logging.Field) {
+	if m.opts.Logger != nil {
+		m.opts.Logger.Debugw(msg, append([]logging.Field{logging.F("component", "tui")}, fields...)...)
 	}
 }
 

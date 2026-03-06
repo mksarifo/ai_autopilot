@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -55,13 +56,27 @@ func (r *Runtime) executeToolCall(ctx context.Context, p loopParams, spec agents
 		return nil, false, errorf(ErrorCodeToolArgs, "execute_tool_call", "tool_call missing args")
 	}
 	var err error
-	normalizedArgs, err := normalizeToolCallArgs(*call.Args)
+	normalizedArgs, err := normalizeToolCallArgsForTool(callName, *call.Args)
 	if err != nil {
 		return nil, false, wrap(ErrorCodeToolArgs, "execute_tool_call", err)
 	}
 	normalizedArgs, err = canonicalizeToolArgs(call.Name, normalizedArgs, p.Prompt, p.WorkspaceRel)
 	if err != nil {
 		return nil, false, wrap(ErrorCodeToolArgs, "execute_tool_call", err)
+	}
+	normalizedArgs, adjusted, err := alignToolArgsToWriteScope(callName, normalizedArgs, p.WriteScopePrefixes)
+	if err != nil {
+		return nil, false, wrap(ErrorCodeToolArgs, "execute_tool_call", err)
+	}
+	if adjusted {
+		events <- Event{
+			Type:    EventTypeStatus,
+			AgentID: p.AgentID,
+			Message: fmt.Sprintf("normalized %s path into allowed workflow scope", callName),
+		}
+	}
+	if err := enforceWriteScope(callName, normalizedArgs, p.WriteScopePrefixes); err != nil {
+		return nil, false, errorf(ErrorCodeToolNotAllowed, "execute_tool_call", "%v", err)
 	}
 	callCopy := *call
 	callCopy.Name = callName
@@ -717,17 +732,20 @@ func (r *Runtime) executeDelegateAgent(ctx context.Context, p loopParams, call *
 	)
 	childHistory := isolateDelegateHistory(p.History)
 	childResult, err := r.runAgentLoop(ctx, loopParams{
-		AgentID:        args.AgentID,
-		Prompt:         delegatePrompt,
-		Depth:          p.Depth + 1,
-		LoopID:         "",
-		WorkspaceRel:   p.WorkspaceRel,
-		WorkspaceRoot:  p.WorkspaceRoot,
-		History:        childHistory,
-		PatchDecisions: p.PatchDecisions,
-		ToolApprovals:  p.ToolApprovals,
-		AutoReflect:    p.AutoReflect,
-		State:          p.State,
+		AgentID:            args.AgentID,
+		Prompt:             delegatePrompt,
+		Depth:              p.Depth + 1,
+		LoopID:             "",
+		WorkspaceRel:       p.WorkspaceRel,
+		WorkspaceRoot:      p.WorkspaceRoot,
+		History:            childHistory,
+		PatchDecisions:     p.PatchDecisions,
+		ToolApprovals:      p.ToolApprovals,
+		AutoReflect:        p.AutoReflect,
+		DisableDelegation:  p.DisableDelegation,
+		DisableTools:       p.DisableTools,
+		WriteScopePrefixes: p.WriteScopePrefixes,
+		State:              p.State,
 	}, events)
 	if err != nil {
 		failure := strings.TrimSpace(err.Error())
@@ -748,4 +766,240 @@ func (r *Runtime) executeDelegateAgent(ctx context.Context, p loopParams, call *
 		"final":           childResult.FinalContent,
 		"write_succeeded": childResult.WriteSucceeded,
 	}, childResult.WriteSucceeded, nil
+}
+
+func normalizeToolCallArgsForTool(toolName string, raw json.RawMessage) (json.RawMessage, error) {
+	normalized, err := normalizeToolCallArgs(raw)
+	if err == nil {
+		return normalized, nil
+	}
+
+	payload, ok := extractWrappedJSONString(raw)
+	if !ok {
+		return nil, err
+	}
+	payload = strings.TrimSpace(payload)
+	if payload == "" {
+		return nil, err
+	}
+
+	switch toolName {
+	case "write_file":
+		rebuilt, marshalErr := json.Marshal(map[string]any{"content": payload})
+		if marshalErr == nil {
+			return json.RawMessage(rebuilt), nil
+		}
+	case "apply_patch":
+		rebuilt, marshalErr := json.Marshal(map[string]any{"diff": payload})
+		if marshalErr == nil {
+			return json.RawMessage(rebuilt), nil
+		}
+	}
+	return nil, err
+}
+
+func extractWrappedJSONString(raw json.RawMessage) (string, bool) {
+	var obj map[string]json.RawMessage
+	if unmarshalErr := json.Unmarshal(raw, &obj); unmarshalErr != nil {
+		return "", false
+	}
+	encoded, ok := obj["json"]
+	if !ok {
+		return "", false
+	}
+	var payload string
+	if unmarshalErr := json.Unmarshal(encoded, &payload); unmarshalErr != nil {
+		return "", false
+	}
+	return payload, true
+}
+
+func enforceWriteScope(toolName string, args json.RawMessage, prefixes []string) error {
+	if len(prefixes) == 0 {
+		return nil
+	}
+	switch toolName {
+	case "write_file":
+		path, err := extractWritePath(args)
+		if err != nil {
+			return err
+		}
+		return ensurePathInPrefixes(path, prefixes)
+	case "apply_patch":
+		paths, err := extractApplyPatchPaths(args)
+		if err != nil {
+			return err
+		}
+		for _, p := range paths {
+			if err := ensurePathInPrefixes(p, prefixes); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func extractWritePath(args json.RawMessage) (string, error) {
+	var obj map[string]any
+	if err := json.Unmarshal(args, &obj); err != nil {
+		return "", fmt.Errorf("decode write_file args: %w", err)
+	}
+	path, _ := obj["path"].(string)
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return "", fmt.Errorf("write_file path is required and must stay within allowed write scope")
+	}
+	return path, nil
+}
+
+func extractApplyPatchPaths(args json.RawMessage) ([]string, error) {
+	var obj map[string]any
+	if err := json.Unmarshal(args, &obj); err != nil {
+		return nil, fmt.Errorf("decode apply_patch args: %w", err)
+	}
+	diff, _ := obj["diff"].(string)
+	diff = strings.TrimSpace(diff)
+	if diff == "" {
+		return nil, nil
+	}
+	paths := make([]string, 0, 4)
+	seen := map[string]struct{}{}
+	for _, line := range strings.Split(strings.ReplaceAll(diff, "\r\n", "\n"), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "+++ ") {
+			continue
+		}
+		p := strings.TrimSpace(strings.TrimPrefix(line, "+++ "))
+		if p == "" || p == "/dev/null" {
+			continue
+		}
+		if len(p) > 2 && (strings.HasPrefix(p, "a/") || strings.HasPrefix(p, "b/")) {
+			p = p[2:]
+		}
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	return paths, nil
+}
+
+func ensurePathInPrefixes(path string, prefixes []string) error {
+	p := filepath.ToSlash(filepath.Clean(strings.TrimSpace(path)))
+	p = strings.TrimPrefix(p, "./")
+	p = strings.Trim(p, "/")
+	if p == "" || p == "." {
+		return fmt.Errorf("path %q is outside allowed write scope: [%s]", path, strings.Join(prefixes, ", "))
+	}
+	if strings.HasPrefix(p, "../") || strings.Contains(p, "/../") {
+		return fmt.Errorf("path %q is outside allowed write scope: [%s]", path, strings.Join(prefixes, ", "))
+	}
+
+	for _, prefix := range prefixes {
+		prefix = filepath.ToSlash(filepath.Clean(strings.TrimSpace(prefix)))
+		prefix = strings.TrimPrefix(prefix, "./")
+		prefix = strings.Trim(prefix, "/")
+		if prefix == "" || prefix == "." {
+			return nil
+		}
+		if p == prefix || strings.HasPrefix(p, prefix+"/") {
+			return nil
+		}
+	}
+	return fmt.Errorf("path %q is outside allowed write scope: [%s]", path, strings.Join(prefixes, ", "))
+}
+
+func alignToolArgsToWriteScope(toolName string, raw json.RawMessage, prefixes []string) (json.RawMessage, bool, error) {
+	if len(prefixes) == 0 {
+		return raw, false, nil
+	}
+	switch toolName {
+	case "write_file":
+		var obj map[string]any
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			return nil, false, fmt.Errorf("decode write_file args: %w", err)
+		}
+		changed := false
+		path, _ := obj["path"].(string)
+		normalized, pathChanged := alignPathToPrefixes(path, prefixes)
+		if pathChanged {
+			obj["path"] = normalized
+			changed = true
+		}
+		if _, ok := obj["overwrite"]; !ok {
+			obj["overwrite"] = true
+			changed = true
+		}
+		if _, ok := obj["create_dirs"]; !ok {
+			obj["create_dirs"] = true
+			changed = true
+		}
+		if !changed {
+			return raw, false, nil
+		}
+		rebuilt, err := json.Marshal(obj)
+		if err != nil {
+			return nil, false, fmt.Errorf("encode write_file args: %w", err)
+		}
+		return json.RawMessage(rebuilt), true, nil
+	case "apply_patch":
+		var obj map[string]any
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			return nil, false, fmt.Errorf("decode apply_patch args: %w", err)
+		}
+		changed := false
+		if path, ok := obj["path"].(string); ok {
+			if normalized, pathChanged := alignPathToPrefixes(path, prefixes); pathChanged {
+				obj["path"] = normalized
+				changed = true
+			}
+		}
+		if !changed {
+			return raw, false, nil
+		}
+		rebuilt, err := json.Marshal(obj)
+		if err != nil {
+			return nil, false, fmt.Errorf("encode apply_patch args: %w", err)
+		}
+		return json.RawMessage(rebuilt), true, nil
+	default:
+		return raw, false, nil
+	}
+}
+
+func alignPathToPrefixes(path string, prefixes []string) (string, bool) {
+	p := filepath.ToSlash(filepath.Clean(strings.TrimSpace(path)))
+	p = strings.TrimPrefix(p, "./")
+	p = strings.Trim(p, "/")
+	if p == "" || p == "." {
+		return path, false
+	}
+	for _, prefix := range prefixes {
+		pr := filepath.ToSlash(filepath.Clean(strings.TrimSpace(prefix)))
+		pr = strings.TrimPrefix(pr, "./")
+		pr = strings.Trim(pr, "/")
+		if pr == "" || pr == "." {
+			return p, false
+		}
+		if p == pr || strings.HasPrefix(p, pr+"/") {
+			return p, false
+		}
+		if !strings.HasPrefix(pr, ".") {
+			continue
+		}
+		alias := strings.TrimPrefix(pr, ".")
+		if alias == "" {
+			continue
+		}
+		if p == alias || strings.HasPrefix(p, alias+"/") {
+			return "." + p, true
+		}
+	}
+	return p, false
 }

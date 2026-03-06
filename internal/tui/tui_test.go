@@ -304,6 +304,114 @@ func TestSpecSlashCommandStartsAsyncFlow(t *testing.T) {
 	}
 }
 
+func TestSpecGateAppearsImmediatelyAfterRuntimeDone(t *testing.T) {
+	root := t.TempDir()
+	workspace := "workspace"
+	feature := "demo-feature"
+	workflowDir := filepath.Join(root, workspace, ".autopilot", "specs", feature)
+	if err := os.MkdirAll(workflowDir, 0o755); err != nil {
+		t.Fatalf("mkdir workflow dir: %v", err)
+	}
+	workflow := map[string]any{
+		"version":                     1,
+		"active":                      true,
+		"workspace":                   workspace,
+		"feature_name":                feature,
+		"phase":                       "tasks",
+		"mode":                        "new",
+		"awaiting_approval":           true,
+		"awaiting_feedback":           false,
+		"awaiting_start_confirmation": false,
+		"armed":                       false,
+		"current_task_id":             "",
+		"task_attempts":               map[string]int{},
+		"last_error":                  "",
+	}
+	raw, err := json.Marshal(workflow)
+	if err != nil {
+		t.Fatalf("marshal workflow: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(workflowDir, "workflow.json"), raw, 0o644); err != nil {
+		t.Fatalf("write workflow.json: %v", err)
+	}
+
+	m := newTestModel()
+	m.workspaceRel = workspace
+	m.specCtl = specflow.NewController(&runtime.Runtime{}, root, nil)
+
+	m = mustUpdate(t, m, runtimeEventMsg{
+		event: runtime.Event{Type: runtime.EventTypeDone, AgentID: "planner", Content: "ok"},
+	})
+
+	if m.status != "Tasks review pending (press Y to approve / N to revise)" {
+		t.Fatalf("expected spec approval status, got %q", m.status)
+	}
+	found := false
+	for _, msg := range m.messages {
+		if msg.Role == "system" && strings.Contains(msg.Content, "Tasks review is pending") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected immediate spec review notice in chat")
+	}
+}
+
+func TestAwaitingApproval_EnterStartsSpecFeedbackDirectly(t *testing.T) {
+	root := t.TempDir()
+	workspace := "workspace"
+	feature := "demo-feature"
+	workflowDir := filepath.Join(root, workspace, ".autopilot", "specs", feature)
+	if err := os.MkdirAll(workflowDir, 0o755); err != nil {
+		t.Fatalf("mkdir workflow dir: %v", err)
+	}
+	workflow := map[string]any{
+		"version":                     1,
+		"active":                      true,
+		"workspace":                   workspace,
+		"feature_name":                feature,
+		"phase":                       "clarification",
+		"mode":                        "new",
+		"awaiting_approval":           true,
+		"awaiting_feedback":           false,
+		"awaiting_start_confirmation": false,
+		"armed":                       false,
+		"current_task_id":             "",
+		"task_attempts":               map[string]int{},
+		"last_error":                  "",
+		"initial_prompt":              "build app",
+		"clarified_summary":           "draft",
+	}
+	raw, err := json.Marshal(workflow)
+	if err != nil {
+		t.Fatalf("marshal workflow: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(workflowDir, "workflow.json"), raw, 0o644); err != nil {
+		t.Fatalf("write workflow.json: %v", err)
+	}
+
+	m := newTestModel()
+	m.workspaceRel = workspace
+	m.specCtl = specflow.NewController(&runtime.Runtime{}, root, nil)
+	m.input.SetValue("Please include offline sync behavior")
+
+	m = mustUpdate(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	if !m.running {
+		t.Fatalf("expected spec feedback operation to start while awaiting approval")
+	}
+	if m.events == nil {
+		t.Fatalf("expected runtime event stream for spec feedback")
+	}
+	for i := 0; i < 32; i++ {
+		msg := listenForRuntime(m.events)()
+		m = mustUpdate(t, m, msg)
+		if _, ok := msg.(sessionDoneMsg); ok {
+			break
+		}
+	}
+}
+
 func TestNaturalPromptSubmitStillWorks(t *testing.T) {
 	m := newTestModel()
 	m.input.SetValue("hello")

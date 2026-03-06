@@ -89,6 +89,11 @@ type SessionParams struct {
 	AutoReflect    bool
 	// DisableDelegation blocks delegate_agent tool execution for this session.
 	DisableDelegation bool
+	// DisableTools blocks all tool execution for this session.
+	DisableTools bool
+	// WriteScopePrefixes constrains write-capable tools to repo-relative prefixes.
+	// Empty means unrestricted (subject to normal repo sandboxing).
+	WriteScopePrefixes []string
 }
 
 // Runtime owns orchestration over model clients and tools.
@@ -116,18 +121,20 @@ type Runtime struct {
 }
 
 type loopParams struct {
-	AgentID           string
-	Prompt            string
-	Depth             int
-	LoopID            string
-	WorkspaceRel      string
-	WorkspaceRoot     string
-	History           []models.Message
-	PatchDecisions    <-chan PatchDecision
-	ToolApprovals     <-chan ToolApproval
-	AutoReflect       bool
-	DisableDelegation bool
-	State             *sessionState
+	AgentID            string
+	Prompt             string
+	Depth              int
+	LoopID             string
+	WorkspaceRel       string
+	WorkspaceRoot      string
+	History            []models.Message
+	PatchDecisions     <-chan PatchDecision
+	ToolApprovals      <-chan ToolApproval
+	AutoReflect        bool
+	DisableDelegation  bool
+	DisableTools       bool
+	WriteScopePrefixes []string
+	State              *sessionState
 }
 
 type loopResult struct {

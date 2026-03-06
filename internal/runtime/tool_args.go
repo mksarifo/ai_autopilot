@@ -247,6 +247,8 @@ func extractLooseBoolField(payload, key string) (bool, bool) {
 
 func canonicalizeToolArgs(toolName string, raw json.RawMessage, promptHint, _ string) (json.RawMessage, error) {
 	switch toolName {
+	case "read_file":
+		return canonicalizeReadFileArgs(raw, promptHint)
 	case "write_file":
 		return canonicalizeWriteFileArgs(raw, promptHint)
 	case "apply_patch":
@@ -254,6 +256,38 @@ func canonicalizeToolArgs(toolName string, raw json.RawMessage, promptHint, _ st
 	default:
 		return raw, nil
 	}
+}
+
+func canonicalizeReadFileArgs(raw json.RawMessage, promptHint string) (json.RawMessage, error) {
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return nil, fmt.Errorf("decode read_file args: %w", err)
+	}
+
+	path := firstStringValue(obj, "path", "file_path", "filepath", "file", "target_path", "target", "name", "filename", "relative_path")
+	if path == "" {
+		if inferred, ok := inferPathFromPrompt(promptHint); ok {
+			path = inferred
+		}
+	}
+	if path != "" {
+		obj["path"] = path
+	}
+
+	delete(obj, "file_path")
+	delete(obj, "filepath")
+	delete(obj, "file")
+	delete(obj, "target_path")
+	delete(obj, "target")
+	delete(obj, "name")
+	delete(obj, "filename")
+	delete(obj, "relative_path")
+
+	rebuilt, err := json.Marshal(obj)
+	if err != nil {
+		return nil, fmt.Errorf("encode canonical read_file args: %w", err)
+	}
+	return json.RawMessage(rebuilt), nil
 }
 
 func canonicalizeWriteFileArgs(raw json.RawMessage, promptHint string) (json.RawMessage, error) {

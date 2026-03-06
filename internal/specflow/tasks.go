@@ -18,15 +18,18 @@ const (
 )
 
 type taskItem struct {
-	LineIndex    int
-	Indent       string
-	Status       taskStatus
-	Number       string
-	Title        string
-	Requirements string
+	LineIndex     int
+	Indent        string
+	Status        taskStatus
+	Number        string
+	RawTitle      string
+	Title         string
+	Requirements  string
+	ParallelGroup string
 }
 
-var taskLinePattern = regexp.MustCompile(`^(\s*)- \[( |~|x)\] (\d+(?:\.\d+)*)\.\s+(.+?)\s*$`)
+var taskLinePattern = regexp.MustCompile(`^(\s*)- \[( |~|x)\] (\d+(?:\.\d+)*)(?:\.)?\s+(.+?)\s*$`)
+var parallelTagPattern = regexp.MustCompile(`(?i)\[(?:parallel|p):\s*([a-z0-9][a-z0-9_-]*)\]`)
 
 func parseTaskItems(content string) ([]taskItem, []string) {
 	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
@@ -36,12 +39,16 @@ func parseTaskItems(content string) ([]taskItem, []string) {
 		if len(m) != 5 {
 			continue
 		}
+		rawTitle := strings.TrimSpace(m[4])
+		title, group := parseTaskTitleMetadata(rawTitle)
 		item := taskItem{
-			LineIndex: i,
-			Indent:    m[1],
-			Status:    taskStatus(m[2]),
-			Number:    m[3],
-			Title:     strings.TrimSpace(m[4]),
+			LineIndex:     i,
+			Indent:        m[1],
+			Status:        taskStatus(m[2]),
+			Number:        m[3],
+			RawTitle:      rawTitle,
+			Title:         title,
+			ParallelGroup: group,
 		}
 		items = append(items, item)
 	}
@@ -62,6 +69,28 @@ func parseTaskItems(content string) ([]taskItem, []string) {
 	return items, lines
 }
 
+func parseTaskTitleMetadata(raw string) (title string, parallelGroup string) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", ""
+	}
+	matches := parallelTagPattern.FindAllStringSubmatch(raw, -1)
+	for _, m := range matches {
+		if len(m) >= 2 {
+			candidate := strings.ToLower(strings.TrimSpace(m[1]))
+			if candidate != "" {
+				parallelGroup = candidate
+			}
+		}
+	}
+	clean := strings.TrimSpace(parallelTagPattern.ReplaceAllString(raw, ""))
+	clean = strings.Join(strings.Fields(clean), " ")
+	if clean == "" {
+		clean = raw
+	}
+	return clean, parallelGroup
+}
+
 func firstPendingTask(items []taskItem) (taskItem, bool) {
 	for _, it := range items {
 		if it.Status == taskNotStarted {
@@ -69,6 +98,70 @@ func firstPendingTask(items []taskItem) (taskItem, bool) {
 		}
 	}
 	return taskItem{}, false
+}
+
+func pendingTasksOrdered(items []taskItem) []taskItem {
+	out := make([]taskItem, 0, len(items))
+	for _, it := range items {
+		if it.Status == taskNotStarted {
+			out = append(out, it)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return compareTaskNumber(out[i].Number, out[j].Number) < 0
+	})
+	return out
+}
+
+func inProgressTasks(items []taskItem) []taskItem {
+	out := make([]taskItem, 0, len(items))
+	for _, it := range items {
+		if it.Status == taskInProgress {
+			out = append(out, it)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return compareTaskNumber(out[i].Number, out[j].Number) < 0
+	})
+	return out
+}
+
+func selectExecutionBatch(items []taskItem) []taskItem {
+	pending := pendingTasksOrdered(items)
+	if len(pending) == 0 {
+		return nil
+	}
+	first := pending[0]
+	if strings.TrimSpace(first.ParallelGroup) == "" {
+		return []taskItem{first}
+	}
+	depth := taskDepth(first.Number)
+	group := strings.TrimSpace(strings.ToLower(first.ParallelGroup))
+	batch := make([]taskItem, 0, len(pending))
+	for _, it := range pending {
+		if strings.TrimSpace(strings.ToLower(it.ParallelGroup)) != group {
+			continue
+		}
+		if taskDepth(it.Number) != depth {
+			continue
+		}
+		batch = append(batch, it)
+	}
+	if len(batch) == 0 {
+		return []taskItem{first}
+	}
+	sort.Slice(batch, func(i, j int) bool {
+		return compareTaskNumber(batch[i].Number, batch[j].Number) < 0
+	})
+	return batch
+}
+
+func taskDepth(number string) int {
+	parts := strings.Split(strings.TrimSpace(number), ".")
+	if len(parts) == 0 {
+		return 0
+	}
+	return len(parts)
 }
 
 func setTaskStatus(path string, number string, status taskStatus) error {
@@ -89,7 +182,11 @@ func setTaskStatus(path string, number string, status taskStatus) error {
 		return fmt.Errorf("task %s not found", number)
 	}
 	it := items[idx]
-	lines[it.LineIndex] = fmt.Sprintf("%s- [%s] %s. %s", it.Indent, string(status), it.Number, it.Title)
+	title := strings.TrimSpace(it.RawTitle)
+	if title == "" {
+		title = strings.TrimSpace(it.Title)
+	}
+	lines[it.LineIndex] = fmt.Sprintf("%s- [%s] %s. %s", it.Indent, string(status), it.Number, title)
 	updated := strings.Join(lines, "\n")
 	if err := os.WriteFile(path, []byte(updated), 0o644); err != nil {
 		return fmt.Errorf("write tasks: %w", err)
@@ -98,11 +195,15 @@ func setTaskStatus(path string, number string, status taskStatus) error {
 }
 
 func validateTasksDocument(content string) error {
-	items, _ := parseTaskItems(content)
+	items, lines := parseTaskItems(content)
 	if len(items) == 0 {
 		return fmt.Errorf("tasks document must include at least one checkbox task")
 	}
+	if len(items) < 10 {
+		return fmt.Errorf("tasks document must include at least 10 coding tasks for exhaustive breakdown")
+	}
 	seen := make(map[string]struct{}, len(items))
+	parallelGroups := make(map[string]int)
 	for _, it := range items {
 		if _, ok := seen[it.Number]; ok {
 			return fmt.Errorf("duplicate task number: %s", it.Number)
@@ -115,6 +216,37 @@ func validateTasksDocument(content string) error {
 		if strings.TrimSpace(it.Requirements) == "" {
 			return fmt.Errorf("task %s is missing requirements reference", it.Number)
 		}
+		if strings.TrimSpace(it.ParallelGroup) != "" {
+			parallelGroups[it.ParallelGroup]++
+		}
+	}
+	for i, it := range items {
+		blockStart := it.LineIndex + 1
+		blockEnd := len(lines)
+		if i+1 < len(items) {
+			blockEnd = items[i+1].LineIndex
+		}
+		hasImplementationBullet := false
+		for j := blockStart; j < blockEnd; j++ {
+			trimmed := strings.TrimSpace(lines[j])
+			if trimmed == "" {
+				continue
+			}
+			lower := strings.ToLower(trimmed)
+			if strings.HasPrefix(lower, "- _requirements:") || strings.HasPrefix(lower, "_requirements:") {
+				continue
+			}
+			if strings.HasPrefix(trimmed, "- ") {
+				hasImplementationBullet = true
+				break
+			}
+		}
+		if !hasImplementationBullet {
+			return fmt.Errorf("task %s must include implementation detail bullets", it.Number)
+		}
+	}
+	if len(items) >= 8 && len(parallelGroups) == 0 {
+		return fmt.Errorf("tasks document must include at least one [parallel:<group>] tag for independent tasks")
 	}
 
 	lower := strings.ToLower(content)

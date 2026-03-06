@@ -197,6 +197,20 @@ func (r *Runtime) runAgentLoop(ctx context.Context, p loopParams, events chan<- 
 		r.recordModelSuccess(p.State, p.AgentID, selection.Provider, selection.Model)
 		events <- Event{Type: EventTypeEnvelope, AgentID: p.AgentID, Envelope: env}
 
+		if env.Final == nil {
+			if normalizedFinal, ok := extractMisclassifiedFinalFromToolCall(env.ToolCall); ok {
+				events <- Event{
+					Type:    EventTypeStatus,
+					AgentID: p.AgentID,
+					Message: "normalized tool_call(name=final) into final response",
+				}
+				env.Final = &FinalEnvelope{
+					Type:    EnvelopeTypeFinal,
+					Content: normalizedFinal,
+				}
+			}
+		}
+
 		if env.Final != nil {
 			if writeIntent && !madeWriteToolCall {
 				if !nudgedForWrite && step+1 < maxSteps {
@@ -242,6 +256,23 @@ func (r *Runtime) runAgentLoop(ctx context.Context, p loopParams, events chan<- 
 		if env.ToolCall == nil {
 			return loopResult{}, errorf(ErrorCodeModelProtocol, "run_loop", "model response did not include final or tool_call envelope")
 		}
+		if p.DisableTools {
+			msg := fmt.Sprintf(
+				"tools are disabled for this workflow; model attempted tool_call %q",
+				strings.TrimSpace(env.ToolCall.Name),
+			)
+			events <- Event{
+				Type:    EventTypeStatus,
+				AgentID: p.AgentID,
+				Message: msg,
+			}
+			return loopResult{}, errorf(
+				ErrorCodeToolNotAllowed,
+				"run_loop",
+				"%s",
+				msg,
+			)
+		}
 
 		messages = append(messages, models.Message{Role: models.RoleAssistant, Content: string(env.Raw)})
 
@@ -275,6 +306,15 @@ func (r *Runtime) runAgentLoop(ctx context.Context, p loopParams, events chan<- 
 					"run_loop",
 					err,
 					"delegate_agent is disabled for this workflow",
+				)
+			}
+			if len(p.WriteScopePrefixes) > 0 && (env.ToolCall.Name == "write_file" || env.ToolCall.Name == "apply_patch") &&
+				strings.Contains(strings.ToLower(err.Error()), "outside allowed write scope") {
+				return loopResult{}, wrapf(
+					ErrorCodeToolNotAllowed,
+					"run_loop",
+					err,
+					"write blocked by workflow path scope",
 				)
 			}
 			if p.State != nil {
@@ -418,4 +458,54 @@ func extractDelegateResult(env *ToolResultEnvelope) (string, bool, bool, bool) {
 		return "", false, false, false
 	}
 	return payload.Final, payload.WriteSucceeded, payload.Cached, true
+}
+
+func extractMisclassifiedFinalFromToolCall(call *ToolCallEnvelope) (string, bool) {
+	if call == nil {
+		return "", false
+	}
+	if !strings.EqualFold(strings.TrimSpace(call.Name), "final") {
+		return "", false
+	}
+	if call.Args == nil {
+		return "", false
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(*call.Args, &obj); err != nil {
+		return "", false
+	}
+	if content, ok := firstNonEmptyString(obj, "content", "text", "message", "final"); ok {
+		return content, true
+	}
+	rawJSON, _ := obj["json"].(string)
+	rawJSON = strings.TrimSpace(rawJSON)
+	if rawJSON == "" {
+		return "", false
+	}
+	var nested map[string]any
+	if err := json.Unmarshal([]byte(rawJSON), &nested); err == nil {
+		if content, ok := firstNonEmptyString(nested, "content", "text", "message", "final"); ok {
+			return content, true
+		}
+		if typ, _ := nested["type"].(string); strings.EqualFold(strings.TrimSpace(typ), string(EnvelopeTypeFinal)) {
+			if content, ok := firstNonEmptyString(nested, "content", "text", "message", "final"); ok {
+				return content, true
+			}
+		}
+	}
+	if !strings.HasPrefix(rawJSON, "{") && !strings.HasPrefix(rawJSON, "[") {
+		return rawJSON, true
+	}
+	return "", false
+}
+
+func firstNonEmptyString(obj map[string]any, keys ...string) (string, bool) {
+	for _, key := range keys {
+		v, _ := obj[key].(string)
+		v = strings.TrimSpace(v)
+		if v != "" {
+			return v, true
+		}
+	}
+	return "", false
 }
