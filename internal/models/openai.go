@@ -14,6 +14,7 @@ import (
 
 // OpenAIClient is a Client implementation for OpenAI's chat completion API.
 type OpenAIClient struct {
+	provider   string
 	baseURL    *url.URL
 	apiKey     string
 	model      string
@@ -23,18 +24,28 @@ type OpenAIClient struct {
 // NewOpenAIClient constructs a new OpenAIClient.
 // baseURL may be empty to use the default https://api.openai.com/v1.
 func NewOpenAIClient(apiKey, baseURL, model string, httpClient *http.Client) (*OpenAIClient, error) {
+	return NewOpenAICompatibleClient("openai", apiKey, baseURL, model, httpClient)
+}
+
+// NewOpenAICompatibleClient constructs a client for providers that expose an
+// OpenAI-compatible /chat/completions API.
+func NewOpenAICompatibleClient(provider, apiKey, baseURL, model string, httpClient *http.Client) (*OpenAIClient, error) {
+	provider = strings.TrimSpace(provider)
+	if provider == "" {
+		provider = "openai"
+	}
 	if apiKey == "" {
-		return nil, fmt.Errorf("openai api key must not be empty")
+		return nil, fmt.Errorf("%s api key must not be empty", provider)
 	}
 	if baseURL == "" {
 		baseURL = "https://api.openai.com/v1"
 	}
 	u, err := url.Parse(baseURL)
 	if err != nil {
-		return nil, fmt.Errorf("parse openai base url: %w", err)
+		return nil, fmt.Errorf("parse %s base url: %w", provider, err)
 	}
 	if u.Scheme == "" || u.Host == "" {
-		return nil, fmt.Errorf("invalid openai base url %q", baseURL)
+		return nil, fmt.Errorf("invalid %s base url %q", provider, baseURL)
 	}
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 0}
@@ -42,11 +53,17 @@ func NewOpenAIClient(apiKey, baseURL, model string, httpClient *http.Client) (*O
 	if model == "" {
 		model = "gpt-4.1-mini"
 	}
-	return &OpenAIClient{baseURL: u, apiKey: apiKey, model: model, httpClient: httpClient}, nil
+	return &OpenAIClient{
+		provider:   provider,
+		baseURL:    u,
+		apiKey:     apiKey,
+		model:      model,
+		httpClient: httpClient,
+	}, nil
 }
 
 // Provider implements Client.
-func (c *OpenAIClient) Provider() string { return "openai" }
+func (c *OpenAIClient) Provider() string { return c.provider }
 
 type openAIChatMessage struct {
 	Role    string `json:"role"`
@@ -87,7 +104,7 @@ func (c *OpenAIClient) Stream(ctx context.Context, req Request) (<-chan StreamEv
 	}
 	body, err := json.Marshal(&payload)
 	if err != nil {
-		return nil, fmt.Errorf("marshal openai request: %w", err)
+		return nil, fmt.Errorf("marshal %s request: %w", c.provider, err)
 	}
 
 	u := *c.baseURL
@@ -95,19 +112,19 @@ func (c *OpenAIClient) Stream(ctx context.Context, req Request) (<-chan StreamEv
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(body))
 	if err != nil {
-		return nil, fmt.Errorf("create openai request: %w", err)
+		return nil, fmt.Errorf("create %s request: %w", c.provider, err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
 
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("openai request: %w", err)
+		return nil, fmt.Errorf("%s request: %w", c.provider, err)
 	}
 	if resp.StatusCode != http.StatusOK {
 		defer resp.Body.Close()
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
-		return nil, fmt.Errorf("openai returned %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+		return nil, fmt.Errorf("%s returned %d: %s", c.provider, resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
 
 	events := make(chan StreamEvent)

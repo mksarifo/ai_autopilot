@@ -65,7 +65,6 @@ type Options struct {
 	DefaultModelChain     []agents.ModelTarget
 	DefaultMaxSteps       int
 	DefaultStepTimeout    time.Duration
-	ModelTemperature      float32
 	FirstTokenTimeout     time.Duration
 	ProviderStrikeLimit   int
 	MaxToolCalls          int
@@ -110,7 +109,6 @@ type Runtime struct {
 	defaultModelChain     []agents.ModelTarget
 	defaultMaxSteps       int
 	defaultStepTimeout    time.Duration
-	modelTemperature      float32
 	firstTokenTimeout     time.Duration
 	providerStrikeLimit   int
 	maxToolCalls          int

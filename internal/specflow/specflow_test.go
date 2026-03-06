@@ -229,8 +229,54 @@ func TestAllocateFeatureNameCollision(t *testing.T) {
 
 func TestSlugifyFeatureName_StripsImperativePrefix(t *testing.T) {
 	got := slugifyFeatureName("create a todo app using electron")
-	if got != "todo-app-using-electron" {
+	if got != "todo-electron" {
 		t.Fatalf("unexpected slug: %q", got)
+	}
+}
+
+func TestSlugifyFeatureName_CompactsLongPrompt(t *testing.T) {
+	got := slugifyFeatureName("create a production-ready app using vuejs and vite for a todo list that uses supabase as backend with authentication and offline sync")
+	if len(got) > 40 {
+		t.Fatalf("expected compact slug <= 40 chars, got %q (%d chars)", got, len(got))
+	}
+	if strings.Contains(got, "using") || strings.Contains(got, "with") {
+		t.Fatalf("expected filler tokens to be removed from slug, got %q", got)
+	}
+}
+
+func TestBuildFallbackClarificationQuestions_RangeAndContext(t *testing.T) {
+	questions := buildFallbackClarificationQuestions("create a todo app using electron and supabase", "")
+	if len(questions) < minClarificationQuestions || len(questions) > maxClarificationQuestions {
+		t.Fatalf("expected %d-%d questions, got %d: %+v", minClarificationQuestions, maxClarificationQuestions, len(questions), questions)
+	}
+	joined := strings.ToLower(strings.Join(questions, "\n"))
+	if !strings.Contains(joined, "desktop") {
+		t.Fatalf("expected desktop-specific clarification question, got: %+v", questions)
+	}
+	if !strings.Contains(joined, "supabase") {
+		t.Fatalf("expected supabase-specific clarification question, got: %+v", questions)
+	}
+}
+
+func TestExtractClarificationQuestions_PadsAndCapsRange(t *testing.T) {
+	clarification := `
+Feature summary:
+- Build a todo app with Electron.
+
+Clarifying questions:
+- Should tasks support due dates?
+- Do we need reminders?
+
+Assumptions if unanswered:
+- Use local storage.
+`
+	questions := extractClarificationQuestions(clarification, "create a todo app using electron", "")
+	if len(questions) < minClarificationQuestions || len(questions) > maxClarificationQuestions {
+		t.Fatalf("expected %d-%d questions, got %d: %+v", minClarificationQuestions, maxClarificationQuestions, len(questions), questions)
+	}
+	joined := strings.ToLower(strings.Join(questions, "\n"))
+	if !strings.Contains(joined, "desktop") {
+		t.Fatalf("expected context-aware fallback augmentation, got: %+v", questions)
 	}
 }
 
@@ -337,7 +383,7 @@ func TestStart_ClarificationFallbackWhenDelegationBlocked(t *testing.T) {
 	if err != nil {
 		t.Fatalf("status: %v", err)
 	}
-	if st.FeatureName != "todo-app-using-electron" {
+	if st.FeatureName != "todo-electron" {
 		t.Fatalf("unexpected feature name: %q", st.FeatureName)
 	}
 	if st.Phase != PhaseClarification || !st.AwaitingClarificationQA || st.AwaitingApproval {
@@ -405,7 +451,7 @@ func TestStart_ClarificationFallbackWhenModelMisclassifiesFinalAsTool(t *testing
 	if err != nil {
 		t.Fatalf("status: %v", err)
 	}
-	if st.FeatureName != "todo-app-using-electron" {
+	if st.FeatureName != "todo-electron" {
 		t.Fatalf("unexpected feature name: %q", st.FeatureName)
 	}
 	if st.Phase != PhaseClarification || !st.AwaitingClarificationQA || st.AwaitingApproval {
@@ -475,7 +521,7 @@ func TestStart_ClarificationFallbackWhenModelEmitsClarifyToolCall(t *testing.T) 
 	if err != nil {
 		t.Fatalf("status: %v", err)
 	}
-	if st.FeatureName != "todo-app-using-electron" {
+	if st.FeatureName != "todo-electron" {
 		t.Fatalf("unexpected feature name: %q", st.FeatureName)
 	}
 	if st.Phase != PhaseClarification || !st.AwaitingClarificationQA || st.AwaitingApproval {

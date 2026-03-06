@@ -78,7 +78,6 @@ func main() {
 		DefaultModelChain:     cfg.Models.DefaultChain,
 		DefaultMaxSteps:       cfg.Runtime.DefaultMaxSteps,
 		DefaultStepTimeout:    cfg.Runtime.DefaultStepTimeout,
-		ModelTemperature:      cfg.Runtime.ModelTemperature,
 		FirstTokenTimeout:     cfg.Runtime.FirstTokenTimeout,
 		ProviderStrikeLimit:   cfg.Runtime.ProviderStrikeLimit,
 		MaxToolCalls:          cfg.Runtime.MaxToolCalls,
@@ -176,6 +175,45 @@ func registerModelClients(router *models.Router, cfg *config.Config) error {
 		}
 	}
 
+	if config.ProviderEnabled(cfg.Models.Providers.Gemini) {
+		if key, ok := config.ResolveAPIKey(cfg.Models.Providers.Gemini); ok {
+			httpClient := &http.Client{Timeout: cfg.Models.Providers.Gemini.Timeout}
+			client, err := models.NewGeminiClient(
+				key,
+				cfg.Models.Providers.Gemini.BaseURL,
+				cfg.Models.Providers.Gemini.DefaultModel,
+				httpClient,
+			)
+			if err != nil {
+				return fmt.Errorf("create gemini client: %w", err)
+			}
+			router.AddClient(client)
+			registered++
+		}
+	}
+
+	for _, providerName := range sortedProviderConfigKeys(cfg.Models.Providers.OpenAICompatible) {
+		providerCfg := cfg.Models.Providers.OpenAICompatible[providerName]
+		if !config.ProviderEnabled(providerCfg) {
+			continue
+		}
+		if key, ok := config.ResolveAPIKey(providerCfg); ok {
+			httpClient := &http.Client{Timeout: providerCfg.Timeout}
+			client, err := models.NewOpenAICompatibleClient(
+				providerName,
+				key,
+				providerCfg.BaseURL,
+				providerCfg.DefaultModel,
+				httpClient,
+			)
+			if err != nil {
+				return fmt.Errorf("create openai-compatible client %q: %w", providerName, err)
+			}
+			router.AddClient(client)
+			registered++
+		}
+	}
+
 	if registered == 0 {
 		return fmt.Errorf("no model clients enabled/configured")
 	}
@@ -252,11 +290,27 @@ func sortedAgentIDs(specs map[string]agents.Spec) []string {
 	return out
 }
 
+func sortedProviderConfigKeys(m map[string]config.ProviderConfig) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(m))
+	for key := range m {
+		key = strings.TrimSpace(key)
+		if key == "" {
+			continue
+		}
+		out = append(out, key)
+	}
+	sort.Strings(out)
+	return out
+}
+
 func startupProviderHealth(cfg *config.Config, logger *logging.Logger) ([]string, bool) {
 	lines := make([]string, 0, 3)
 	degraded := false
 
-	check := func(provider string, pcfg config.ProviderConfig, requireKey bool, path string) {
+	check := func(provider string, pcfg config.ProviderConfig, requireKey bool, path string, authMode string) {
 		if !config.ProviderEnabled(pcfg) {
 			line := fmt.Sprintf("%s: disabled", provider)
 			lines = append(lines, line)
@@ -290,7 +344,7 @@ func startupProviderHealth(cfg *config.Config, logger *logging.Logger) ([]string
 		}
 
 		checkCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-		ok, detail := probeProviderEndpoint(checkCtx, pcfg.BaseURL, path, key)
+		ok, detail := probeProviderEndpoint(checkCtx, pcfg.BaseURL, path, key, authMode)
 		cancel()
 		if !ok {
 			degraded = true
@@ -316,24 +370,33 @@ func startupProviderHealth(cfg *config.Config, logger *logging.Logger) ([]string
 		}
 	}
 
-	check("openrouter", cfg.Models.Providers.OpenRouter, true, "/models")
-	check("openai", cfg.Models.Providers.OpenAI, true, "/models")
-	check("ollama", cfg.Models.Providers.Ollama, false, "/api/tags")
+	check("openrouter", cfg.Models.Providers.OpenRouter, true, "/models", "bearer")
+	check("openai", cfg.Models.Providers.OpenAI, true, "/models", "bearer")
+	check("gemini", cfg.Models.Providers.Gemini, true, "/models", "query")
+	for _, providerName := range sortedProviderConfigKeys(cfg.Models.Providers.OpenAICompatible) {
+		check(providerName, cfg.Models.Providers.OpenAICompatible[providerName], true, "/models", "bearer")
+	}
+	check("ollama", cfg.Models.Providers.Ollama, false, "/api/tags", "none")
 	return lines, degraded
 }
 
-func probeProviderEndpoint(ctx context.Context, baseURL, path, apiKey string) (bool, string) {
+func probeProviderEndpoint(ctx context.Context, baseURL, path, apiKey, authMode string) (bool, string) {
 	u, err := url.Parse(strings.TrimSpace(baseURL))
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return false, "invalid base_url"
 	}
 	u.Path = joinURLPathLocal(u.Path, path)
+	if strings.EqualFold(authMode, "query") && strings.TrimSpace(apiKey) != "" {
+		q := u.Query()
+		q.Set("key", apiKey)
+		u.RawQuery = q.Encode()
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return false, "request build failed"
 	}
-	if apiKey != "" {
+	if strings.EqualFold(authMode, "bearer") && apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 

@@ -173,6 +173,13 @@ func TestNormalizeToolCallArgs_SalvagesBrokenApplyPatchJSONWrapper(t *testing.T)
 	}
 }
 
+func TestNormalizeToolCallArgs_DoesNotSalvagePathOnlyPayload(t *testing.T) {
+	raw := json.RawMessage(`{"json":"path: .autopilot/specs/demo/requirements.md"}`)
+	if _, err := normalizeToolCallArgs(raw); err == nil {
+		t.Fatalf("expected error for path-only salvage payload")
+	}
+}
+
 func TestNormalizeToolCallArgsForTool_WriteFileRawMarkdownFallback(t *testing.T) {
 	raw := json.RawMessage(`{"json":"# Requirements Document\n\n## Introduction\n..."}`)
 	got, err := normalizeToolCallArgsForTool("write_file", raw)
@@ -248,6 +255,21 @@ func TestCanonicalizeWriteFileArgs_AcceptsSynonyms(t *testing.T) {
 	}
 	if obj["create_dirs"] != true {
 		t.Fatalf("unexpected create_dirs: %#v", obj["create_dirs"])
+	}
+}
+
+func TestCanonicalizeWriteFileArgs_IgnoresNameAlias(t *testing.T) {
+	raw := json.RawMessage(`{"name":"todo-list-app","content":"hello"}`)
+	got, err := canonicalizeToolArgs("write_file", raw, "", "")
+	if err != nil {
+		t.Fatalf("canonicalizeToolArgs: %v", err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(got, &obj); err != nil {
+		t.Fatalf("unmarshal canonical args: %v", err)
+	}
+	if _, ok := obj["path"]; ok {
+		t.Fatalf("expected name alias to be ignored, got path=%#v", obj["path"])
 	}
 }
 
@@ -346,6 +368,21 @@ func TestCanonicalizeApplyPatchArgs_JoinsLineArray(t *testing.T) {
 	diff, _ := obj["diff"].(string)
 	if !strings.Contains(diff, "@@ -1,1 +1,1 @@") {
 		t.Fatalf("expected joined diff lines, got: %#v", obj["diff"])
+	}
+}
+
+func TestCanonicalizeApplyPatchArgs_DropsInvalidAbsolutePathAlias(t *testing.T) {
+	raw := json.RawMessage(`{"path":"/name","patch":"--- a/file.txt\n+++ b/file.txt\n@@ -1,1 +1,1 @@\n-old\n+new\n"}`)
+	got, err := canonicalizeToolArgs("apply_patch", raw, "", "")
+	if err != nil {
+		t.Fatalf("canonicalizeToolArgs: %v", err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(got, &obj); err != nil {
+		t.Fatalf("unmarshal canonical args: %v", err)
+	}
+	if _, ok := obj["path"]; ok {
+		t.Fatalf("expected invalid absolute path alias to be dropped, got: %#v", obj["path"])
 	}
 }
 

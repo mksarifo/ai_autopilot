@@ -22,8 +22,9 @@ const writePolicyPrompt = "When user intent requires creating or modifying files
 
 // ModelTarget describes a single provider+model pair in an agent's fallback chain.
 type ModelTarget struct {
-	Provider string `json:"provider" yaml:"provider"`
-	Model    string `json:"model" yaml:"model"`
+	Provider    string   `json:"provider" yaml:"provider"`
+	Model       string   `json:"model" yaml:"model"`
+	Temperature *float32 `json:"temperature,omitempty" yaml:"temperature,omitempty"`
 }
 
 // Spec represents the static configuration for an agent.

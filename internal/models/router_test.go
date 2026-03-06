@@ -147,3 +147,32 @@ func TestRouter_FirstTokenTimeoutFallsBackToNextTarget(t *testing.T) {
 		t.Fatalf("unexpected event: %+v", ev)
 	}
 }
+
+func TestRouter_UsesTargetTemperature(t *testing.T) {
+	var gotTemp float32
+	router := NewRouter()
+	router.AddClient(&fakeClient{
+		provider: "ok",
+		streamFn: func(ctx context.Context, req Request) (<-chan StreamEvent, error) {
+			gotTemp = req.Temperature
+			ch := make(chan StreamEvent, 2)
+			ch <- StreamEvent{Kind: StreamEventKindContent, Content: "x"}
+			ch <- StreamEvent{Kind: StreamEventKindDone}
+			close(ch)
+			return ch, nil
+		},
+	})
+
+	targetTemp := float32(0.75)
+	selection, err := router.Stream(context.Background(), []agents.ModelTarget{
+		{Provider: "ok", Model: "m1", Temperature: &targetTemp},
+	}, Request{FirstTokenTimeout: 50 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("router.Stream: %v", err)
+	}
+	for range selection.Events {
+	}
+	if gotTemp != targetTemp {
+		t.Fatalf("expected target temperature %v, got %v", targetTemp, gotTemp)
+	}
+}

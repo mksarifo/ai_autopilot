@@ -120,7 +120,6 @@ func (r *Runtime) runAgentLoop(ctx context.Context, p loopParams, events chan<- 
 		modelCtx, modelCancel := context.WithTimeout(ctx, stepTimeout)
 		selection, err := r.router.Stream(modelCtx, activeChain, models.Request{
 			Messages:          messages,
-			Temperature:       r.modelTemperature,
 			FirstTokenTimeout: r.firstTokenTimeout,
 			ResponseFormat:    strictEnvelopeResponseFormat(),
 		})

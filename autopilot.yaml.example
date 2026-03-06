@@ -8,10 +8,16 @@ models:
   default_chain:
     - provider: openai
       model: gpt-4.1-mini
+      temperature: 0.2
+    - provider: gemini
+      model: gemini-2.0-flash
+      temperature: 0.2
     - provider: openrouter
       model: openai/gpt-4.1-mini
+      temperature: 0.2
     - provider: ollama
       model: qwen3:8b
+      temperature: 0.2
   providers:
     ollama:
       base_url: http://127.0.0.1:11434
@@ -27,12 +33,22 @@ models:
       api_key_env: OPENROUTER_API_KEY
       default_model: openai/gpt-4.1-mini
       timeout: 120s
+    gemini:
+      base_url: https://generativelanguage.googleapis.com/v1beta
+      api_key_env: GEMINI_API_KEY
+      default_model: gemini-2.0-flash
+      timeout: 120s
+    openai_compatible:
+      wavespeed:
+        base_url: https://api.wavespeed.ai/v1
+        api_key_env: WAVESPEED_API_KEY
+        default_model: gpt-4.1-mini
+        timeout: 120s
 
 runtime:
   default_agent: orchestrator
   default_max_steps: 8
   default_step_timeout: 12s
-  model_temperature: 0.2
   first_token_timeout: 4s
   provider_strike_limit: 1
   agent_parallel_spawns:
@@ -71,10 +87,13 @@ agents:
     model_chain:
       - provider: openai
         model: gpt-4.1-mini
+        temperature: 0.2
       - provider: openrouter
         model: openai/gpt-4.1-mini
+        temperature: 0.2
       - provider: ollama
         model: qwen3:8b
+        temperature: 0.2
     allowed_tools:
       - project_tree
       - rg_search
@@ -84,15 +103,20 @@ agents:
     model_chain:
       - provider: ollama
         model: qwen3:8b
+        temperature: 0.2
   editor:
     model_chain:
       - provider: openai
         model: gpt-4.1-mini
+        temperature: 0.2
       - provider: openrouter
         model: openai/gpt-4.1-mini
+        temperature: 0.2
       - provider: ollama
         model: qwen3:8b
+        temperature: 0.2
   runner:
     model_chain:
       - provider: openrouter
         model: openai/gpt-4.1-mini
+        temperature: 0.2

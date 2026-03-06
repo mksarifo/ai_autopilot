@@ -6,12 +6,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
 
 	"autopilot/internal/tools"
 )
+
+var slugTokenPattern = regexp.MustCompile(`[a-z0-9]+`)
 
 func normalizeWorkspace(workspace string) string {
 	workspace = strings.TrimSpace(workspace)
@@ -139,30 +142,77 @@ func slugifyFeatureName(prompt string) string {
 	if s == "" {
 		return "feature"
 	}
-	var b strings.Builder
-	lastDash := false
-	for _, r := range s {
-		switch {
-		case r >= 'a' && r <= 'z':
-			b.WriteRune(r)
-			lastDash = false
-		case r >= '0' && r <= '9':
-			b.WriteRune(r)
-			lastDash = false
-		default:
-			if !lastDash {
-				b.WriteByte('-')
-				lastDash = true
-			}
-		}
-	}
-	out := strings.Trim(b.String(), "-")
-	if out == "" {
+
+	tokens := slugTokenPattern.FindAllString(strings.ToLower(s), -1)
+	if len(tokens) == 0 {
 		return "feature"
 	}
-	if len(out) > 64 {
-		out = strings.Trim(out[:64], "-")
+	stopWords := map[string]struct{}{
+		"a": {}, "an": {}, "the": {}, "and": {}, "or": {}, "to": {}, "for": {}, "of": {}, "in": {}, "on": {}, "at": {}, "by": {},
+		"with": {}, "using": {}, "use": {}, "that": {}, "which": {}, "from": {}, "into": {}, "as": {}, "is": {}, "are": {},
+		"app": {}, "application": {}, "project": {}, "system": {}, "tool": {}, "tools": {},
+		"create": {}, "build": {}, "implement": {}, "add": {}, "make": {}, "develop": {}, "design": {}, "generate": {},
+		"setup": {}, "set": {}, "up": {}, "scaffold": {},
 	}
+	normalizeToken := func(token string) string {
+		switch token {
+		case "nextjs":
+			return "next"
+		case "vuejs":
+			return "vue"
+		case "javascript":
+			return "js"
+		case "typescript":
+			return "ts"
+		default:
+			return token
+		}
+	}
+
+	outTokens := make([]string, 0, 6)
+	seen := map[string]struct{}{}
+	for _, token := range tokens {
+		token = normalizeToken(strings.TrimSpace(token))
+		if token == "" {
+			continue
+		}
+		if _, skip := stopWords[token]; skip {
+			continue
+		}
+		if _, dup := seen[token]; dup {
+			continue
+		}
+		seen[token] = struct{}{}
+		outTokens = append(outTokens, token)
+		if len(outTokens) >= 6 {
+			break
+		}
+	}
+	if len(outTokens) == 0 {
+		return "feature"
+	}
+
+	const maxSlugLen = 40
+	out := strings.Join(outTokens, "-")
+	if len(out) > maxSlugLen {
+		trimmed := make([]string, 0, len(outTokens))
+		for _, token := range outTokens {
+			next := token
+			if len(trimmed) > 0 {
+				next = strings.Join(append(append([]string{}, trimmed...), token), "-")
+			}
+			if len(next) > maxSlugLen {
+				break
+			}
+			trimmed = append(trimmed, token)
+		}
+		if len(trimmed) > 0 {
+			out = strings.Join(trimmed, "-")
+		} else {
+			out = out[:maxSlugLen]
+		}
+	}
+	out = strings.Trim(out, "-")
 	if out == "" {
 		return "feature"
 	}

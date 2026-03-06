@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // WriteFileArgs defines arguments for the write_file tool.
@@ -50,6 +51,9 @@ func (t *WriteFileTool) Call(ctx context.Context, repoRoot string, rawArgs json.
 	if args.Path == "" {
 		return nil, errors.New("path must not be empty")
 	}
+	if err := validateWriteTargetPath(args.Path); err != nil {
+		return nil, err
+	}
 	if len(args.Content) > t.maxBytes {
 		return nil, fmt.Errorf("content too large: %d bytes (max %d)", len(args.Content), t.maxBytes)
 	}
@@ -79,6 +83,9 @@ func (t *WriteFileTool) Call(ctx context.Context, repoRoot string, rawArgs json.
 	exists := statErr == nil
 	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
 		return nil, fmt.Errorf("stat path: %w", statErr)
+	}
+	if !exists && strings.TrimSpace(args.Content) == "" {
+		return nil, errors.New("content must not be empty when creating a new file")
 	}
 	if exists && !args.Overwrite {
 		current, readErr := os.ReadFile(fullPath)
@@ -122,4 +129,25 @@ func parentMissing(parent string) bool {
 		return !info.IsDir()
 	}
 	return errors.Is(err, os.ErrNotExist)
+}
+
+func validateWriteTargetPath(path string) error {
+	p := filepath.ToSlash(filepath.Clean(strings.TrimSpace(path)))
+	p = strings.TrimPrefix(p, "./")
+	p = strings.Trim(p, "/")
+	if p == "" || p == "." {
+		return errors.New("path must not be empty")
+	}
+	if strings.Contains(p, "/") {
+		return nil
+	}
+	if strings.Contains(p, ".") || strings.HasPrefix(p, ".") {
+		return nil
+	}
+	switch strings.ToLower(p) {
+	case "makefile", "dockerfile", "readme", "license", "notice", "changelog", "usage":
+		return nil
+	default:
+		return fmt.Errorf("path %q is ambiguous; include an extension or nested path", path)
+	}
 }

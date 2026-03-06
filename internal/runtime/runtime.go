@@ -21,9 +21,6 @@ func New(router *models.Router, toolRegistry *tools.Registry, specs map[string]a
 	if opts.DefaultStepTimeout <= 0 {
 		opts.DefaultStepTimeout = 12 * time.Second
 	}
-	if opts.ModelTemperature == 0 {
-		opts.ModelTemperature = 0.2
-	}
 	if opts.FirstTokenTimeout <= 0 {
 		opts.FirstTokenTimeout = 4 * time.Second
 	}
@@ -77,7 +74,6 @@ func New(router *models.Router, toolRegistry *tools.Registry, specs map[string]a
 		defaultModelChain:     append([]agents.ModelTarget(nil), opts.DefaultModelChain...),
 		defaultMaxSteps:       opts.DefaultMaxSteps,
 		defaultStepTimeout:    opts.DefaultStepTimeout,
-		modelTemperature:      opts.ModelTemperature,
 		firstTokenTimeout:     opts.FirstTokenTimeout,
 		providerStrikeLimit:   opts.ProviderStrikeLimit,
 		maxToolCalls:          opts.MaxToolCalls,

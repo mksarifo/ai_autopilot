@@ -2,7 +2,9 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -37,9 +39,11 @@ type ModelsConfig struct {
 }
 
 type ProviderConfigs struct {
-	Ollama     ProviderConfig `yaml:"ollama"`
-	OpenAI     ProviderConfig `yaml:"openai"`
-	OpenRouter ProviderConfig `yaml:"openrouter"`
+	Ollama           ProviderConfig            `yaml:"ollama"`
+	OpenAI           ProviderConfig            `yaml:"openai"`
+	OpenRouter       ProviderConfig            `yaml:"openrouter"`
+	Gemini           ProviderConfig            `yaml:"gemini"`
+	OpenAICompatible map[string]ProviderConfig `yaml:"openai_compatible"`
 }
 
 type ProviderConfig struct {
@@ -66,7 +70,6 @@ type RuntimeConfig struct {
 	DefaultAgent          string         `yaml:"default_agent"`
 	DefaultMaxSteps       int            `yaml:"default_max_steps"`
 	DefaultStepTimeout    time.Duration  `yaml:"default_step_timeout"`
-	ModelTemperature      float32        `yaml:"model_temperature"`
 	FirstTokenTimeout     time.Duration  `yaml:"first_token_timeout"`
 	ProviderStrikeLimit   int            `yaml:"provider_strike_limit"`
 	AgentParallelSpawns   map[string]int `yaml:"agent_parallel_spawns"`
@@ -85,6 +88,10 @@ type TUIConfig struct {
 	ShowRawEnvelopes bool `yaml:"show_raw_envelopes"`
 }
 
+const defaultModelTargetTemperature float32 = 0.2
+
+var customProviderNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,63}$`)
+
 // Default returns a config with production-safe defaults.
 func Default() Config {
 	cfg := Config{
@@ -97,9 +104,9 @@ func Default() Config {
 		},
 		Models: ModelsConfig{
 			DefaultChain: []agents.ModelTarget{
-				{Provider: "ollama", Model: "qwen3:8b"},
-				{Provider: "openai", Model: "gpt-4.1-mini"},
-				{Provider: "openrouter", Model: "openai/gpt-4.1-mini"},
+				{Provider: "ollama", Model: "qwen3:8b", Temperature: float32Ptr(defaultModelTargetTemperature)},
+				{Provider: "openai", Model: "gpt-4.1-mini", Temperature: float32Ptr(defaultModelTargetTemperature)},
+				{Provider: "openrouter", Model: "openai/gpt-4.1-mini", Temperature: float32Ptr(defaultModelTargetTemperature)},
 			},
 			Providers: ProviderConfigs{
 				Ollama: ProviderConfig{
@@ -119,6 +126,13 @@ func Default() Config {
 					DefaultModel: "openai/gpt-4.1-mini",
 					Timeout:      120 * time.Second,
 				},
+				Gemini: ProviderConfig{
+					BaseURL:      "https://generativelanguage.googleapis.com/v1beta",
+					APIKeyEnv:    "GEMINI_API_KEY",
+					DefaultModel: "gemini-2.0-flash",
+					Timeout:      120 * time.Second,
+				},
+				OpenAICompatible: map[string]ProviderConfig{},
 			},
 		},
 		Agents: map[string]agents.Spec{},
@@ -136,7 +150,6 @@ func Default() Config {
 			DefaultAgent:          agents.AgentOrchestrator,
 			DefaultMaxSteps:       8,
 			DefaultStepTimeout:    12 * time.Second,
-			ModelTemperature:      0.2,
 			FirstTokenTimeout:     4 * time.Second,
 			ProviderStrikeLimit:   1,
 			AgentParallelSpawns:   map[string]int{agents.AgentEditor: 2},
@@ -202,9 +215,6 @@ func (c *Config) applyDefaults() {
 	if c.Runtime.DefaultStepTimeout <= 0 {
 		c.Runtime.DefaultStepTimeout = 12 * time.Second
 	}
-	if c.Runtime.ModelTemperature <= 0 {
-		c.Runtime.ModelTemperature = 0.2
-	}
 	if c.Runtime.FirstTokenTimeout <= 0 {
 		c.Runtime.FirstTokenTimeout = 4 * time.Second
 	}
@@ -268,6 +278,13 @@ func (c *Config) applyDefaults() {
 	if len(c.Models.DefaultChain) == 0 {
 		c.Models.DefaultChain = Default().Models.DefaultChain
 	}
+	applyModelChainDefaults(c.Models.DefaultChain)
+	for id, spec := range c.Agents {
+		if len(spec.ModelChain) > 0 {
+			applyModelChainDefaults(spec.ModelChain)
+			c.Agents[id] = spec
+		}
+	}
 	if c.Models.Providers.Ollama.BaseURL == "" {
 		c.Models.Providers.Ollama.BaseURL = Default().Models.Providers.Ollama.BaseURL
 	}
@@ -301,6 +318,78 @@ func (c *Config) applyDefaults() {
 	if c.Models.Providers.OpenRouter.Timeout <= 0 {
 		c.Models.Providers.OpenRouter.Timeout = Default().Models.Providers.OpenRouter.Timeout
 	}
+	if c.Models.Providers.Gemini.BaseURL == "" {
+		c.Models.Providers.Gemini.BaseURL = Default().Models.Providers.Gemini.BaseURL
+	}
+	if c.Models.Providers.Gemini.APIKeyEnv == "" {
+		c.Models.Providers.Gemini.APIKeyEnv = Default().Models.Providers.Gemini.APIKeyEnv
+	}
+	if c.Models.Providers.Gemini.DefaultModel == "" {
+		c.Models.Providers.Gemini.DefaultModel = Default().Models.Providers.Gemini.DefaultModel
+	}
+	if c.Models.Providers.Gemini.Timeout <= 0 {
+		c.Models.Providers.Gemini.Timeout = Default().Models.Providers.Gemini.Timeout
+	}
+	if c.Models.Providers.OpenAICompatible == nil {
+		c.Models.Providers.OpenAICompatible = map[string]ProviderConfig{}
+	}
+	for name, pcfg := range c.Models.Providers.OpenAICompatible {
+		if pcfg.BaseURL == "" {
+			pcfg.BaseURL = Default().Models.Providers.OpenAI.BaseURL
+		}
+		if pcfg.APIKeyEnv == "" {
+			pcfg.APIKeyEnv = defaultOpenAICompatibleAPIKeyEnv(name)
+		}
+		if pcfg.DefaultModel == "" {
+			pcfg.DefaultModel = Default().Models.Providers.OpenAI.DefaultModel
+		}
+		if pcfg.Timeout <= 0 {
+			pcfg.Timeout = Default().Models.Providers.OpenAI.Timeout
+		}
+		c.Models.Providers.OpenAICompatible[name] = pcfg
+	}
+}
+
+func applyModelChainDefaults(chain []agents.ModelTarget) {
+	for i := range chain {
+		if chain[i].Temperature == nil {
+			chain[i].Temperature = float32Ptr(defaultModelTargetTemperature)
+		}
+	}
+}
+
+func defaultOpenAICompatibleAPIKeyEnv(providerName string) string {
+	providerName = strings.TrimSpace(strings.ToUpper(providerName))
+	if providerName == "" {
+		return "OPENAI_COMPATIBLE_API_KEY"
+	}
+	var b strings.Builder
+	lastUnderscore := false
+	for _, r := range providerName {
+		switch {
+		case r >= 'A' && r <= 'Z':
+			b.WriteRune(r)
+			lastUnderscore = false
+		case r >= '0' && r <= '9':
+			b.WriteRune(r)
+			lastUnderscore = false
+		default:
+			if !lastUnderscore {
+				b.WriteByte('_')
+				lastUnderscore = true
+			}
+		}
+	}
+	out := strings.Trim(b.String(), "_")
+	if out == "" {
+		out = "OPENAI_COMPATIBLE"
+	}
+	return out + "_API_KEY"
+}
+
+func float32Ptr(v float32) *float32 {
+	x := v
+	return &x
 }
 
 // Validate performs consistency checks.
@@ -313,9 +402,6 @@ func (c *Config) Validate() error {
 	}
 	if c.Runtime.DefaultStepTimeout <= 0 {
 		return fmt.Errorf("runtime.default_step_timeout must be > 0")
-	}
-	if c.Runtime.ModelTemperature <= 0 || c.Runtime.ModelTemperature > 2 {
-		return fmt.Errorf("runtime.model_temperature must be > 0 and <= 2")
 	}
 	if c.Runtime.FirstTokenTimeout <= 0 {
 		return fmt.Errorf("runtime.first_token_timeout must be > 0")
@@ -355,6 +441,9 @@ func (c *Config) Validate() error {
 		if strings.TrimSpace(mt.Provider) == "" || strings.TrimSpace(mt.Model) == "" {
 			return fmt.Errorf("models.default_chain[%d] must include provider and model", i)
 		}
+		if mt.Temperature != nil && (*mt.Temperature <= 0 || *mt.Temperature > 2) {
+			return fmt.Errorf("models.default_chain[%d].temperature must be > 0 and <= 2", i)
+		}
 	}
 	for id, spec := range c.Agents {
 		if spec.ID != "" && spec.ID != id {
@@ -364,9 +453,64 @@ func (c *Config) Validate() error {
 			if strings.TrimSpace(mt.Provider) == "" || strings.TrimSpace(mt.Model) == "" {
 				return fmt.Errorf("agents.%s.model_chain[%d] must include provider and model", id, i)
 			}
+			if mt.Temperature != nil && (*mt.Temperature <= 0 || *mt.Temperature > 2) {
+				return fmt.Errorf("agents.%s.model_chain[%d].temperature must be > 0 and <= 2", id, i)
+			}
+		}
+	}
+	if err := validateProviderBaseURL("models.providers.ollama.base_url", c.Models.Providers.Ollama.BaseURL); err != nil {
+		return err
+	}
+	if err := validateProviderBaseURL("models.providers.openai.base_url", c.Models.Providers.OpenAI.BaseURL); err != nil {
+		return err
+	}
+	if err := validateProviderBaseURL("models.providers.openrouter.base_url", c.Models.Providers.OpenRouter.BaseURL); err != nil {
+		return err
+	}
+	if err := validateProviderBaseURL("models.providers.gemini.base_url", c.Models.Providers.Gemini.BaseURL); err != nil {
+		return err
+	}
+	for name, pcfg := range c.Models.Providers.OpenAICompatible {
+		trimmed := strings.TrimSpace(name)
+		if trimmed == "" {
+			return fmt.Errorf("models.providers.openai_compatible contains empty provider name")
+		}
+		if !customProviderNamePattern.MatchString(trimmed) {
+			return fmt.Errorf("models.providers.openai_compatible.%s provider name is invalid (allowed: lowercase letters, numbers, '.', '-', '_')", name)
+		}
+		if isReservedProviderName(trimmed) {
+			return fmt.Errorf("models.providers.openai_compatible.%s conflicts with reserved provider name", name)
+		}
+		fieldPrefix := fmt.Sprintf("models.providers.openai_compatible.%s", name)
+		if err := validateProviderBaseURL(fieldPrefix+".base_url", pcfg.BaseURL); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func validateProviderBaseURL(field, raw string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return fmt.Errorf("%s must not be empty", field)
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("%s invalid: %w", field, err)
+	}
+	if strings.TrimSpace(u.Scheme) == "" || strings.TrimSpace(u.Host) == "" {
+		return fmt.Errorf("%s must include scheme and host", field)
+	}
+	return nil
+}
+
+func isReservedProviderName(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "openai", "openrouter", "ollama", "gemini":
+		return true
+	default:
+		return false
+	}
 }
 
 // ApplyEnv sets environment variables from Config.Env.
@@ -459,7 +603,50 @@ func looksLikeAPIKeyLiteral(v string) bool {
 	if v == "" || strings.Contains(v, " ") {
 		return false
 	}
-	return strings.HasPrefix(v, "sk-") || strings.HasPrefix(v, "or-")
+	// Common provider key prefixes.
+	if strings.HasPrefix(v, "sk-") || strings.HasPrefix(v, "or-") || strings.HasPrefix(v, "AIza") {
+		return true
+	}
+	// Treat UPPER_SNAKE_CASE names as env var identifiers, not literal keys.
+	if isLikelyEnvVarName(v) {
+		return false
+	}
+	// Accept long token-like values often used by third-party OpenAI-compatible providers.
+	if len(v) >= 32 && isHexString(v) {
+		return true
+	}
+	return len(v) >= 24
+}
+
+func isLikelyEnvVarName(v string) bool {
+	if v == "" {
+		return false
+	}
+	hasLetter := false
+	for _, r := range v {
+		switch {
+		case r >= 'A' && r <= 'Z':
+			hasLetter = true
+		case r >= '0' && r <= '9':
+		case r == '_':
+		default:
+			return false
+		}
+	}
+	return hasLetter
+}
+
+func isHexString(v string) bool {
+	if v == "" {
+		return false
+	}
+	for _, r := range v {
+		if (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F') {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // RunCmdAllowlistPrefixes parses configured allowlist strings into argv prefixes.

@@ -97,6 +97,11 @@ func ensureFileExists(path string) error {
 
 var workspacePathPattern = regexp.MustCompile(`[^a-zA-Z0-9_./-]+`)
 
+const (
+	minClarificationQuestions = 5
+	maxClarificationQuestions = 7
+)
+
 func buildClarificationPrompt(initialPrompt string, previousSummary string, feedback string) string {
 	var b strings.Builder
 	b.WriteString("Clarify the feature request by asking focused clarification questions first. ")
@@ -121,7 +126,8 @@ func buildClarificationPrompt(initialPrompt string, previousSummary string, feed
 	b.WriteString("3) Assumptions if unanswered\n")
 	b.WriteString("4) Draft acceptance criteria\n")
 	b.WriteString("\nRequirements:\n")
-	b.WriteString("- Ask 4-8 concrete questions that reduce implementation ambiguity.\n")
+	b.WriteString("- Ask 5-7 concrete questions that reduce implementation ambiguity.\n")
+	b.WriteString("- Questions must be based on the actual request context and constraints.\n")
 	b.WriteString("- Questions must be answerable by the user in short form.\n")
 	b.WriteString("- Keep all content specific to the requested feature.\n")
 	return b.String()
@@ -169,26 +175,113 @@ func synthesizeClarification(initialPrompt, previousSummary, feedback string) st
 }
 
 func buildFallbackClarificationQuestions(summary, feedback string) []string {
-	questions := []string{
-		"What is the exact MVP scope for the first version?",
-		"Which platforms must be supported first (desktop OS targets)?",
-		"What data persistence approach should be used (local file, sqlite, or in-memory for MVP)?",
-		"What non-functional constraints are required (performance, offline support, security)?",
-		"What are the acceptance criteria for done (must-have user flows and tests)?",
+	ctx := strings.ToLower(strings.TrimSpace(summary + " " + feedback))
+	focus := deriveFeatureFocus(summary)
+	questions := make([]string, 0, maxClarificationQuestions+2)
+
+	add := func(q string) {
+		q = strings.TrimSpace(q)
+		if q == "" {
+			return
+		}
+		questions = append(questions, q)
 	}
-	s := strings.ToLower(strings.TrimSpace(summary + " " + feedback))
-	if strings.Contains(s, "electron") {
-		questions = append(questions,
-			"Should Electron use a renderer framework (React/Vue) or vanilla HTML/CSS/JS?",
-			"Do you want packaging/installers included in MVP or only `electron .` development run?",
-		)
+
+	scopeProvided := containsAnyToken(ctx, "mvp", "scope", "phase 1", "phase one", "v1", "must-have", "must have")
+	if !scopeProvided {
+		add(fmt.Sprintf("For %s, what is strictly in scope for v1 and what must be deferred?", focus))
+	}
+
+	stackMentions := selectMentionedTerms(ctx, []string{
+		"electron", "react", "vue", "svelte", "vite", "next.js", "nextjs", "nuxt",
+		"flask", "django", "fastapi", "go", "python", "typescript", "javascript",
+	})
+	if len(stackMentions) == 0 {
+		add("Which language/framework stack should be used for v1?")
+	} else {
+		add(fmt.Sprintf("Confirm the intended stack for v1: %s?", joinNaturalList(stackMentions)))
+	}
+
+	switch {
+	case containsAnyToken(ctx, "electron", "desktop", "windows", "macos", "linux"):
+		platformMentions := selectMentionedTerms(ctx, []string{"macos", "windows", "linux"})
+		if len(platformMentions) > 0 {
+			add(fmt.Sprintf("Which desktop targets are required in v1 (%s)?", joinNaturalList(platformMentions)))
+		} else {
+			add("Which desktop targets are required in v1 (macOS, Windows, Linux)?")
+		}
+		add("Should v1 include packaged installers, or only local development run scripts?")
+	case containsAnyToken(ctx, "web", "browser", "react", "vue", "vite", "nextjs", "next.js", "svelte"):
+		add("What browser support matrix is required (latest Chrome/Firefox/Safari/Edge only, or broader)?")
+	case containsAnyToken(ctx, "cli", "command-line", "terminal"):
+		add("Which operating systems and shells must the CLI support?")
+	default:
+		add("What is the primary runtime target for v1 (web app, desktop app, CLI, or backend service)?")
+	}
+
+	if containsAnyToken(ctx, "todo", "task", "kanban", "checklist") {
+		add("Which task fields and behaviors are required in v1 (status model, due date, priority, tags, reminders)?")
+	} else {
+		add("What are the core data entities and minimum fields required in v1?")
+	}
+
+	switch {
+	case containsAnyToken(ctx, "supabase"):
+		add("For Supabase, which schema/tables and auth mode are required in v1?")
+	case containsAnyToken(ctx, "firebase"):
+		add("For Firebase, which collections, security rules, and auth flow are required in v1?")
+	case containsAnyToken(ctx, "postgres", "mysql", "mongodb", "database", "backend", "api"):
+		add("Which backend/data contracts are fixed for v1, and which are still negotiable?")
+	default:
+		add("How should data be persisted in v1 (local-only, file/sqlite, or remote backend)?")
+	}
+
+	authMentioned := containsAnyToken(ctx, "auth", "login", "oauth", "sso", "account", "permission", "role", "rbac", "user")
+	if authMentioned {
+		add("What authentication/authorization behavior is required in v1 (roles, session model, access boundaries)?")
+	} else {
+		add("Is v1 single-user/no-auth, or must login/permissions be included?")
+	}
+
+	if containsAnyToken(ctx, "offline", "sync", "synchronization", "real-time", "realtime", "collaboration") {
+		add("What sync behavior is required (offline-first, conflict handling, real-time updates, freshness guarantees)?")
+	}
+
+	constraintMentioned := containsAnyToken(ctx, "performance", "latency", "security", "accessibility", "a11y", "compliance", "privacy")
+	if constraintMentioned {
+		add("Which non-functional constraints are strict for v1 (performance, security, accessibility, compliance)?")
+	} else {
+		add("Do you have non-negotiable constraints for v1 (security, performance, accessibility, compliance)?")
+	}
+
+	add("What are the concrete done criteria for v1 (must-pass user flows, tests, and quality gates)?")
+
+	questions = dedupeQuestions(questions)
+	if len(questions) > maxClarificationQuestions {
+		questions = questions[:maxClarificationQuestions]
+	}
+
+	fallbackTail := []string{
+		"Are there any non-negotiable constraints (security, performance, accessibility, compliance)?",
+		"Do you have preferred project conventions (language, libraries, folder structure, test level)?",
+		"What external integrations or services are required in v1?",
+	}
+	for _, q := range fallbackTail {
+		if len(questions) >= minClarificationQuestions {
+			break
+		}
+		questions = append(questions, q)
+		questions = dedupeQuestions(questions)
+	}
+	if len(questions) > maxClarificationQuestions {
+		questions = questions[:maxClarificationQuestions]
 	}
 	return questions
 }
 
 func extractClarificationQuestions(clarification, initialPrompt, feedback string) []string {
 	lines := strings.Split(strings.ReplaceAll(clarification, "\r\n", "\n"), "\n")
-	questions := make([]string, 0, 8)
+	questions := make([]string, 0, maxClarificationQuestions+2)
 	inQuestions := false
 	for _, raw := range lines {
 		line := strings.TrimSpace(raw)
@@ -211,14 +304,32 @@ func extractClarificationQuestions(clarification, initialPrompt, feedback string
 			continue
 		}
 		questions = append(questions, question)
-		if len(questions) >= 8 {
+		if len(questions) >= maxClarificationQuestions {
 			break
 		}
 	}
-	if len(questions) == 0 {
-		questions = append(questions, buildFallbackClarificationQuestions(initialPrompt, feedback)...)
+	questions = dedupeQuestions(questions)
+	if len(questions) < minClarificationQuestions {
+		fallback := buildFallbackClarificationQuestions(initialPrompt, feedback)
+		for _, q := range fallback {
+			if len(questions) >= minClarificationQuestions {
+				break
+			}
+			questions = append(questions, q)
+			questions = dedupeQuestions(questions)
+		}
 	}
-	return dedupeQuestions(questions)
+	if len(questions) > maxClarificationQuestions {
+		questions = questions[:maxClarificationQuestions]
+	}
+	if len(questions) < minClarificationQuestions {
+		questions = append(questions, buildFallbackClarificationQuestions(initialPrompt, feedback)...)
+		questions = dedupeQuestions(questions)
+		if len(questions) > maxClarificationQuestions {
+			questions = questions[:maxClarificationQuestions]
+		}
+	}
+	return questions
 }
 
 func isLikelySectionHeading(line string) bool {
@@ -315,6 +426,88 @@ func dedupeQuestions(in []string) []string {
 		out = append(out, q)
 	}
 	return out
+}
+
+func containsAnyToken(s string, tokens ...string) bool {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if s == "" {
+		return false
+	}
+	for _, token := range tokens {
+		token = strings.ToLower(strings.TrimSpace(token))
+		if token == "" {
+			continue
+		}
+		if strings.Contains(s, token) {
+			return true
+		}
+	}
+	return false
+}
+
+func selectMentionedTerms(ctx string, ordered []string) []string {
+	ctx = strings.ToLower(strings.TrimSpace(ctx))
+	if ctx == "" {
+		return nil
+	}
+	out := make([]string, 0, len(ordered))
+	seen := map[string]struct{}{}
+	for _, term := range ordered {
+		t := strings.ToLower(strings.TrimSpace(term))
+		if t == "" || !strings.Contains(ctx, t) {
+			continue
+		}
+		label := strings.ReplaceAll(t, "nextjs", "next.js")
+		if _, ok := seen[label]; ok {
+			continue
+		}
+		seen[label] = struct{}{}
+		out = append(out, label)
+	}
+	return out
+}
+
+func joinNaturalList(values []string) string {
+	if len(values) == 0 {
+		return ""
+	}
+	if len(values) == 1 {
+		return values[0]
+	}
+	if len(values) == 2 {
+		return values[0] + " and " + values[1]
+	}
+	return strings.Join(values[:len(values)-1], ", ") + ", and " + values[len(values)-1]
+}
+
+func deriveFeatureFocus(summary string) string {
+	clean := strings.Join(strings.Fields(strings.TrimSpace(summary)), " ")
+	if clean == "" {
+		return "this feature"
+	}
+	lower := strings.ToLower(clean)
+	for _, prefix := range []string{
+		"create ",
+		"build ",
+		"implement ",
+		"make ",
+		"develop ",
+		"generate ",
+		"design ",
+		"add ",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			clean = strings.TrimSpace(clean[len(prefix):])
+			break
+		}
+	}
+	if clean == "" {
+		return "this feature"
+	}
+	if len(clean) > 90 {
+		clean = strings.TrimSpace(clean[:90]) + "..."
+	}
+	return clean
 }
 
 func clarificationQuestionPrompt(st State) string {

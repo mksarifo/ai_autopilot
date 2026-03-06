@@ -158,83 +158,147 @@ func salvageArgsFromBrokenPayload(payload string) (map[string]any, bool) {
 	if len(out) == 0 {
 		return nil, false
 	}
+	// Avoid salvaging path-only payloads from malformed prose since this
+	// tends to create accidental files with ambiguous names.
+	if len(out) == 1 {
+		if _, onlyPath := out["path"]; onlyPath {
+			return nil, false
+		}
+	}
+	if p, ok := out["path"].(string); ok {
+		p = normalizeCandidatePath(p)
+		if p == "" {
+			delete(out, "path")
+		} else {
+			out["path"] = p
+		}
+	}
+	if len(out) == 0 {
+		return nil, false
+	}
 	return out, true
 }
 
 func extractLooseStringField(payload, key string) (string, bool) {
 	lower := strings.ToLower(payload)
 	needle := strings.ToLower(key)
-	idx := strings.Index(lower, needle)
-	if idx < 0 {
-		return "", false
-	}
-
-	segment := payload[idx+len(needle):]
-	sep := strings.IndexAny(segment, ":=")
-	if sep < 0 {
-		return "", false
-	}
-	rest := strings.TrimSpace(segment[sep+1:])
-	if rest == "" {
-		return "", false
-	}
-
-	if rest[0] == '"' || rest[0] == '\'' {
-		quote := rest[0]
-		var b strings.Builder
-		escaped := false
-		for i := 1; i < len(rest); i++ {
-			c := rest[i]
-			if escaped {
-				switch c {
-				case 'n':
-					b.WriteByte('\n')
-				case 't':
-					b.WriteByte('\t')
-				case 'r':
-					b.WriteByte('\r')
-				case '\\':
-					b.WriteByte('\\')
-				case '"':
-					b.WriteByte('"')
-				case '\'':
-					b.WriteByte('\'')
-				default:
-					b.WriteByte(c)
-				}
-				escaped = false
-				continue
-			}
-			if c == '\\' {
-				escaped = true
-				continue
-			}
-			if c == quote {
-				value := strings.TrimSpace(b.String())
-				if value == "" {
-					return "", false
-				}
-				return value, true
-			}
-			b.WriteByte(c)
-		}
-		value := strings.TrimSpace(b.String())
-		if value == "" {
+	searchFrom := 0
+	for {
+		rel := strings.Index(lower[searchFrom:], needle)
+		if rel < 0 {
 			return "", false
 		}
-		return strings.TrimRight(value, ",}"), true
-	}
+		idx := searchFrom + rel
+		if !isLooseKeyBoundary(lower, idx, len(needle)) {
+			searchFrom = idx + len(needle)
+			continue
+		}
 
-	end := len(rest)
-	if cut := strings.IndexAny(rest, ",}\n\r"); cut >= 0 {
-		end = cut
+		segment := payload[idx+len(needle):]
+		sep := -1
+		for i := 0; i < len(segment) && i < 8; i++ {
+			switch segment[i] {
+			case ':', '=':
+				sep = i
+				i = len(segment)
+			case ' ', '\t', '\r', '\n', '"', '\'':
+				// skip
+			default:
+				sep = -1
+				i = len(segment)
+			}
+		}
+		if sep < 0 {
+			searchFrom = idx + len(needle)
+			continue
+		}
+		rest := strings.TrimSpace(segment[sep+1:])
+		if rest == "" {
+			searchFrom = idx + len(needle)
+			continue
+		}
+
+		if rest[0] == '"' || rest[0] == '\'' {
+			quote := rest[0]
+			var b strings.Builder
+			escaped := false
+			for i := 1; i < len(rest); i++ {
+				c := rest[i]
+				if escaped {
+					switch c {
+					case 'n':
+						b.WriteByte('\n')
+					case 't':
+						b.WriteByte('\t')
+					case 'r':
+						b.WriteByte('\r')
+					case '\\':
+						b.WriteByte('\\')
+					case '"':
+						b.WriteByte('"')
+					case '\'':
+						b.WriteByte('\'')
+					default:
+						b.WriteByte(c)
+					}
+					escaped = false
+					continue
+				}
+				if c == '\\' {
+					escaped = true
+					continue
+				}
+				if c == quote {
+					value := strings.TrimSpace(b.String())
+					if value == "" {
+						return "", false
+					}
+					return value, true
+				}
+				b.WriteByte(c)
+			}
+			value := strings.TrimSpace(b.String())
+			if value == "" {
+				return "", false
+			}
+			return strings.TrimRight(value, ",}"), true
+		}
+
+		end := len(rest)
+		if cut := strings.IndexAny(rest, ",}\n\r"); cut >= 0 {
+			end = cut
+		}
+		value := strings.TrimSpace(rest[:end])
+		value = strings.Trim(value, `"'`)
+		if value == "" {
+			searchFrom = idx + len(needle)
+			continue
+		}
+		return value, true
 	}
-	value := strings.TrimSpace(rest[:end])
-	value = strings.Trim(value, `"'`)
-	if value == "" {
-		return "", false
+}
+
+func isLooseKeyBoundary(s string, idx, keyLen int) bool {
+	if idx < 0 || idx+keyLen > len(s) {
+		return false
 	}
-	return value, true
+	if idx > 0 {
+		prev := s[idx-1]
+		if isWordByte(prev) {
+			return false
+		}
+	}
+	if idx+keyLen < len(s) {
+		next := s[idx+keyLen]
+		if isWordByte(next) {
+			return false
+		}
+	}
+	return true
+}
+
+func isWordByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
 }
 
 func extractLooseBoolField(payload, key string) (bool, bool) {
@@ -271,14 +335,16 @@ func canonicalizeReadFileArgs(raw json.RawMessage, promptHint string) (json.RawM
 		return nil, fmt.Errorf("decode read_file args: %w", err)
 	}
 
-	path := firstStringValue(obj, "path", "file_path", "filepath", "file", "target_path", "target", "name", "filename", "relative_path")
+	path := firstStringValue(obj, "path", "file_path", "filepath", "file", "target_path", "target", "filename", "relative_path")
 	if path == "" {
 		if inferred, ok := inferPathFromPrompt(promptHint); ok {
 			path = inferred
 		}
 	}
 	if path != "" {
-		obj["path"] = normalizeAutopilotSpecPath(path)
+		if normalized := normalizeCandidatePath(path); normalized != "" {
+			obj["path"] = normalizeAutopilotSpecPath(normalized)
+		}
 	}
 
 	delete(obj, "file_path")
@@ -286,7 +352,6 @@ func canonicalizeReadFileArgs(raw json.RawMessage, promptHint string) (json.RawM
 	delete(obj, "file")
 	delete(obj, "target_path")
 	delete(obj, "target")
-	delete(obj, "name")
 	delete(obj, "filename")
 	delete(obj, "relative_path")
 
@@ -303,7 +368,7 @@ func canonicalizeWriteFileArgs(raw json.RawMessage, promptHint string) (json.Raw
 		return nil, fmt.Errorf("decode write_file args: %w", err)
 	}
 
-	path := firstStringValue(obj, "path", "file_path", "filepath", "file", "target_path", "target", "name", "filename", "output", "output_path")
+	path := firstStringValue(obj, "path", "file_path", "filepath", "file", "target_path", "target", "filename", "output_path")
 	if path == "" {
 		if inferred, ok := inferPathFromPrompt(promptHint); ok {
 			path = inferred
@@ -314,7 +379,9 @@ func canonicalizeWriteFileArgs(raw json.RawMessage, promptHint string) (json.Raw
 	createDirs, createDirsFound := firstBoolValue(obj, "create_dirs", "mkdir", "make_dirs")
 
 	if path != "" {
-		obj["path"] = normalizeAutopilotSpecPath(path)
+		if normalized := normalizeCandidatePath(path); normalized != "" {
+			obj["path"] = normalizeAutopilotSpecPath(normalized)
+		}
 	}
 	if contentFound {
 		obj["content"] = content
@@ -331,9 +398,7 @@ func canonicalizeWriteFileArgs(raw json.RawMessage, promptHint string) (json.Raw
 	delete(obj, "file")
 	delete(obj, "target_path")
 	delete(obj, "target")
-	delete(obj, "name")
 	delete(obj, "filename")
-	delete(obj, "output")
 	delete(obj, "output_path")
 	delete(obj, "text")
 	delete(obj, "body")
@@ -369,7 +434,7 @@ func canonicalizeApplyPatchArgs(raw json.RawMessage) (json.RawMessage, error) {
 	apply, applyFound := firstBoolValue(obj, "apply", "commit", "execute", "write")
 	dryRun, dryRunFound := firstBoolValue(obj, "dry_run", "dryrun", "preview", "validate_only")
 
-	path := firstStringValue(obj, "path", "file_path", "filepath", "file", "target_path", "target", "name", "filename")
+	path := firstStringValue(obj, "path", "file_path", "filepath", "file", "target_path", "target", "filename")
 	content, contentFound := firstRawStringValue(obj, "content", "text", "body", "data", "new_content", "replacement")
 
 	if diffFound {
@@ -387,7 +452,11 @@ func canonicalizeApplyPatchArgs(raw json.RawMessage) (json.RawMessage, error) {
 		obj["dry_run"] = dryRun
 	}
 	if path != "" {
-		obj["path"] = normalizeAutopilotSpecPath(path)
+		if normalized := normalizeCandidatePath(path); normalized != "" {
+			obj["path"] = normalizeAutopilotSpecPath(normalized)
+		} else {
+			delete(obj, "path")
+		}
 	}
 	if contentFound {
 		obj["content"] = content
@@ -410,7 +479,6 @@ func canonicalizeApplyPatchArgs(raw json.RawMessage) (json.RawMessage, error) {
 	delete(obj, "file")
 	delete(obj, "target_path")
 	delete(obj, "target")
-	delete(obj, "name")
 	delete(obj, "filename")
 	delete(obj, "text")
 	delete(obj, "body")

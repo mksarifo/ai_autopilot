@@ -94,3 +94,37 @@ func TestOpenRouterStream_ResponseFormatOmittedWhenAbsent(t *testing.T) {
 		t.Fatalf("did not expect response_format when Request.ResponseFormat is nil: %s", string(captured))
 	}
 }
+
+func TestOpenAICompatibleClient_UsesCustomProviderName(t *testing.T) {
+	httpClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if got := req.Header.Get("Authorization"); got != "Bearer ws-test" {
+				t.Fatalf("unexpected authorization header: %q", got)
+			}
+			if req.URL.Path != "/v1/chat/completions" {
+				t.Fatalf("unexpected path: %s", req.URL.Path)
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader("data: [DONE]\n")),
+			}, nil
+		}),
+	}
+
+	client, err := NewOpenAICompatibleClient("wavespeed", "ws-test", "https://api.wavespeed.ai/v1", "wavespeed-fast", httpClient)
+	if err != nil {
+		t.Fatalf("NewOpenAICompatibleClient: %v", err)
+	}
+	if client.Provider() != "wavespeed" {
+		t.Fatalf("unexpected provider name: %q", client.Provider())
+	}
+	stream, err := client.Stream(context.Background(), Request{
+		Messages: []Message{{Role: RoleUser, Content: "hello"}},
+	})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	for range stream {
+	}
+}

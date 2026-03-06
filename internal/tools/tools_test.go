@@ -199,3 +199,35 @@ func TestWriteFileTool_AutoCreatesParentDirsWhenOmitted(t *testing.T) {
 		t.Fatalf("unexpected content: %q", string(got))
 	}
 }
+
+func TestWriteFileTool_RejectsEmptyContentOnCreate(t *testing.T) {
+	dir := t.TempDir()
+	tool := NewWriteFileTool(1024)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	raw, _ := json.Marshal(WriteFileArgs{
+		Path:      "src/package.json",
+		Content:   "   ",
+		Overwrite: false,
+	})
+	if _, err := tool.Call(ctx, dir, raw); err == nil {
+		t.Fatalf("expected empty-content create error")
+	}
+}
+
+func TestWriteFileTool_RejectsAmbiguousRootFilename(t *testing.T) {
+	dir := t.TempDir()
+	tool := NewWriteFileTool(1024)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	raw, _ := json.Marshal(WriteFileArgs{
+		Path:      "todo-list-app",
+		Content:   "hello",
+		Overwrite: false,
+	})
+	if _, err := tool.Call(ctx, dir, raw); err == nil {
+		t.Fatalf("expected ambiguous filename error")
+	}
+}

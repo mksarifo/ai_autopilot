@@ -15,6 +15,8 @@ type Router struct {
 	clients map[string]Client
 }
 
+const defaultTargetTemperature float32 = 0.2
+
 // NewRouter constructs an empty Router. Clients can be added with AddClient.
 func NewRouter() *Router {
 	return &Router{clients: make(map[string]Client)}
@@ -57,6 +59,7 @@ func (r *Router) Stream(ctx context.Context, chain []agents.ModelTarget, req Req
 
 		rreq := req
 		rreq.Model = model
+		rreq.Temperature = resolveTargetTemperature(target, req.Temperature)
 		attemptCtx, attemptCancel := context.WithCancel(ctx)
 		stream, err := client.Stream(attemptCtx, rreq)
 		if err != nil {
@@ -88,6 +91,18 @@ func (r *Router) Stream(ctx context.Context, chain []agents.ModelTarget, req Req
 		return StreamSelection{}, fmt.Errorf("no matching clients for configured model targets")
 	}
 	return StreamSelection{}, fmt.Errorf("all model targets failed: %s", strings.Join(failures, "; "))
+}
+
+func resolveTargetTemperature(target agents.ModelTarget, fallback float32) float32 {
+	if target.Temperature != nil {
+		if t := *target.Temperature; t > 0 {
+			return t
+		}
+	}
+	if fallback > 0 {
+		return fallback
+	}
+	return defaultTargetTemperature
 }
 
 func waitForFirstContent(ctx context.Context, stream <-chan StreamEvent, timeout time.Duration) (<-chan StreamEvent, error) {
