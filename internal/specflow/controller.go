@@ -667,7 +667,7 @@ func (c *Controller) generateDocWithValidation(
 			lastErr = err
 			c.emitStatus(out, phase, featureName, fmt.Sprintf("generation failed (attempt %d/%d): %v", attempt, c.maxDocValidationRepairs, err))
 			prompt = fmt.Sprintf(
-				"Previous generation failed: %v. Rewrite the whole file at %s using write_file only. "+
+				"Previous generation failed: %v. Overwrite and rewrite the whole file at %s using write_file only (overwrite=true, create_dirs=true). "+
 					"You must only write inside %s and must not create or modify prompts/autopilot_spec.txt.",
 				err,
 				docRel,
@@ -684,7 +684,7 @@ func (c *Controller) generateDocWithValidation(
 			lastErr = err
 			c.emitStatus(out, phase, featureName, fmt.Sprintf("validation failed (attempt %d/%d): %v", attempt, c.maxDocValidationRepairs, err))
 			prompt = fmt.Sprintf(
-				"The last %s is invalid: %v. Rewrite the whole file at %s to satisfy all required sections and structure. "+
+				"The last %s is invalid: %v. Overwrite and rewrite the whole file at %s (write_file with overwrite=true, create_dirs=true) to satisfy all required sections and structure. "+
 					"You must only write inside %s and must not create or modify prompts/autopilot_spec.txt.",
 				phase,
 				err,

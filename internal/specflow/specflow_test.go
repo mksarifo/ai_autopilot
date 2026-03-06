@@ -328,6 +328,87 @@ func TestUseFeatureCreatesWorkflowState(t *testing.T) {
 	}
 }
 
+func TestStart_ClarificationNormalFinal_NoWriteIntentFailure(t *testing.T) {
+	tmp := t.TempDir()
+	workspace := "sandbox"
+	if err := os.MkdirAll(filepath.Join(tmp, workspace), 0o755); err != nil {
+		t.Fatalf("mkdir workspace: %v", err)
+	}
+
+	client := &scriptedSpecClient{responses: []string{mustJSON(t, map[string]any{
+		"type": "final",
+		"content": strings.Join([]string{
+			"Feature summary:",
+			"- Build an Electron todo app.",
+			"",
+			"Clarifying questions:",
+			"- What platforms are required?",
+			"- Is offline mode required?",
+			"",
+			"Assumptions if unanswered:",
+			"- Default to local persistence.",
+			"",
+			"Draft acceptance criteria:",
+			"- WHEN a todo is added THEN it SHALL appear in the list.",
+		}, "\n"),
+	})}}
+	router := models.NewRouter()
+	router.AddClient(client)
+
+	rt := runtime.New(router, tools.NewRegistry(), map[string]agents.Spec{
+		agents.AgentOrchestrator: {
+			ID:           agents.AgentOrchestrator,
+			SystemPrompt: "orchestrate",
+			AllowedTools: []string{"delegate_agent", "read_file", "project_tree"},
+			ModelChain:   []agents.ModelTarget{{Provider: "fake", Model: "m1"}},
+			MaxSteps:     4,
+			StepTimeout:  5 * time.Second,
+		},
+	}, tmp, runtime.Options{DefaultAgentID: agents.AgentOrchestrator})
+
+	ctl := NewController(rt, tmp, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	events, err := ctl.Start(ctx, workspace, "do electron")
+	if err != nil {
+		t.Fatalf("spec start: %v", err)
+	}
+
+	var (
+		sawError          bool
+		sawQuestionPrompt bool
+	)
+	for ev := range events {
+		if ev.Type == runtime.EventTypeError {
+			sawError = true
+		}
+		if ev.Type == runtime.EventTypeStatus && strings.Contains(ev.Message, "Clarification question") {
+			sawQuestionPrompt = true
+		}
+	}
+	if sawError {
+		t.Fatalf("did not expect runtime error for normal clarification final")
+	}
+	if !sawQuestionPrompt {
+		t.Fatalf("expected clarification question prompt to be emitted")
+	}
+
+	st, err := ctl.Status(workspace)
+	if err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	if st.FeatureName != "do-electron" {
+		t.Fatalf("unexpected feature name: %q", st.FeatureName)
+	}
+	if st.Phase != PhaseClarification {
+		t.Fatalf("expected clarification phase, got %s", st.Phase)
+	}
+	if !st.AwaitingClarificationQA || st.AwaitingApproval {
+		t.Fatalf("expected awaiting clarification QA=true and approval=false, got qa=%t approval=%t", st.AwaitingClarificationQA, st.AwaitingApproval)
+	}
+}
+
 func TestStart_ClarificationFallbackWhenDelegationBlocked(t *testing.T) {
 	tmp := t.TempDir()
 	workspace := "sandbox"

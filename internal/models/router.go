@@ -43,7 +43,7 @@ func (r *Router) Stream(ctx context.Context, chain []agents.ModelTarget, req Req
 	}
 	failures := make([]string, 0, len(chain))
 
-	for _, target := range chain {
+	for idx, target := range chain {
 		provider := strings.TrimSpace(target.Provider)
 		model := strings.TrimSpace(target.Model)
 		if provider == "" || model == "" {
@@ -60,8 +60,11 @@ func (r *Router) Stream(ctx context.Context, chain []agents.ModelTarget, req Req
 		rreq := req
 		rreq.Model = model
 		rreq.Temperature = resolveTargetTemperature(target, req.Temperature)
+
+		targetsRemaining := len(chain) - idx
+		startTimeout := computeStreamStartTimeout(ctx, req.FirstTokenTimeout, targetsRemaining)
 		attemptCtx, attemptCancel := context.WithCancel(ctx)
-		stream, err := client.Stream(attemptCtx, rreq)
+		stream, err := callStreamWithStartTimeout(attemptCtx, client, rreq, startTimeout)
 		if err != nil {
 			attemptCancel()
 			failures = append(failures, fmt.Sprintf("%s/%s: %v", provider, model, err))
@@ -91,6 +94,87 @@ func (r *Router) Stream(ctx context.Context, chain []agents.ModelTarget, req Req
 		return StreamSelection{}, fmt.Errorf("no matching clients for configured model targets")
 	}
 	return StreamSelection{}, fmt.Errorf("all model targets failed: %s", strings.Join(failures, "; "))
+}
+
+const (
+	defaultStreamStartTimeout = 4 * time.Second
+	minStreamStartTimeout     = 100 * time.Millisecond
+)
+
+type streamCallResult struct {
+	stream <-chan StreamEvent
+	err    error
+}
+
+func callStreamWithStartTimeout(ctx context.Context, client Client, req Request, timeout time.Duration) (<-chan StreamEvent, error) {
+	results := make(chan streamCallResult, 1)
+	go func() {
+		stream, err := client.Stream(ctx, req)
+		results <- streamCallResult{stream: stream, err: err}
+	}()
+
+	if timeout <= 0 {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case res := <-results:
+			return res.stream, res.err
+		}
+	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-results:
+		return res.stream, res.err
+	case <-timer.C:
+		return nil, fmt.Errorf("stream start timeout after %s", timeout)
+	}
+}
+
+func computeStreamStartTimeout(ctx context.Context, firstTokenTimeout time.Duration, targetsRemaining int) time.Duration {
+	base := firstTokenTimeout
+	if base <= 0 {
+		base = defaultStreamStartTimeout
+	}
+	if base < minStreamStartTimeout {
+		base = minStreamStartTimeout
+	}
+	if targetsRemaining <= 1 {
+		if deadline, ok := ctx.Deadline(); ok {
+			remaining := time.Until(deadline)
+			if remaining > 0 {
+				return remaining
+			}
+			return 0
+		}
+		return base
+	}
+
+	budget := base
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return 0
+		}
+		share := remaining / time.Duration(targetsRemaining)
+		if share > 0 && share < budget {
+			budget = share
+		}
+		if budget < minStreamStartTimeout {
+			if remaining < minStreamStartTimeout {
+				budget = remaining
+			} else {
+				budget = minStreamStartTimeout
+			}
+		}
+		if budget > remaining {
+			budget = remaining
+		}
+	}
+	return budget
 }
 
 func resolveTargetTemperature(target agents.ModelTarget, fallback float32) float32 {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -128,3 +129,118 @@ func TestOpenAICompatibleClient_UsesCustomProviderName(t *testing.T) {
 	for range stream {
 	}
 }
+
+func TestOpenAIStream_FallsBackToResponsesForResponsesOnlyModels(t *testing.T) {
+	var seenPaths []string
+	var responsesPayload []byte
+	httpClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			seenPaths = append(seenPaths, req.URL.Path)
+			switch req.URL.Path {
+			case "/v1/chat/completions":
+				return &http.Response{
+					StatusCode: http.StatusNotFound,
+					Header:     make(http.Header),
+					Body: io.NopCloser(strings.NewReader(`{
+  "error": {
+    "message": "This model is only supported in v1/responses and not in v1/chat/completions.",
+    "type": "invalid_request_error",
+    "param": "model",
+    "code": null
+  }
+}`)),
+				}, nil
+			case "/v1/responses":
+				b, _ := io.ReadAll(req.Body)
+				responsesPayload = append([]byte(nil), b...)
+				sse := strings.Join([]string{
+					`event: response.output_text.delta`,
+					`data: {"type":"response.output_text.delta","delta":"hello "}`,
+					"",
+					`data: {"type":"response.output_text.delta","delta":"world"}`,
+					`data: {"type":"response.completed"}`,
+					"",
+				}, "\n")
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(sse)),
+				}, nil
+			default:
+				t.Fatalf("unexpected path: %s", req.URL.Path)
+				return nil, nil
+			}
+		}),
+	}
+
+	client, err := NewOpenAIClient("sk-test", "https://api.openai.com/v1", "gpt-5-mini", httpClient)
+	if err != nil {
+		t.Fatalf("NewOpenAIClient: %v", err)
+	}
+	stream, err := client.Stream(context.Background(), Request{
+		Messages: []Message{{Role: RoleUser, Content: "hello"}},
+		ResponseFormat: &ResponseFormat{
+			Type: "json_schema",
+			JSONSchema: &JSONSchemaSpec{
+				Name:   "agent_envelope",
+				Strict: true,
+				Schema: map[string]any{"type": "object"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+
+	var got strings.Builder
+	for ev := range stream {
+		if ev.Kind == StreamEventKindContent {
+			got.WriteString(ev.Content)
+		}
+	}
+	if got.String() != "hello world" {
+		t.Fatalf("unexpected stream content: %q", got.String())
+	}
+	wantPaths := []string{"/v1/chat/completions", "/v1/responses"}
+	if !reflect.DeepEqual(seenPaths, wantPaths) {
+		t.Fatalf("unexpected request path sequence: got=%v want=%v", seenPaths, wantPaths)
+	}
+
+	var payload map[string]any
+	if err := json.Unmarshal(responsesPayload, &payload); err != nil {
+		t.Fatalf("unmarshal responses payload: %v", err)
+	}
+	text, ok := payload["text"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected text block in responses payload: %s", string(responsesPayload))
+	}
+	format, ok := text["format"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected text.format in responses payload: %s", string(responsesPayload))
+	}
+	if format["type"] != "json_schema" {
+		t.Fatalf("unexpected text.format.type: %v", format["type"])
+	}
+}
+
+func TestIsOpenAIResponsesOnlyModelError(t *testing.T) {
+	err := isOpenAIResponsesOnlyModelError(
+		assertErr("openai returned 404: {\"error\":{\"message\":\"This model is only supported in v1/responses and not in v1/chat/completions.\"}}"),
+	)
+	if !err {
+		t.Fatalf("expected responses-only model error to be detected")
+	}
+	if isOpenAIResponsesOnlyModelError(assertErr("openai returned 404: {\"error\":{\"message\":\"not found\"}}")) {
+		t.Fatalf("did not expect generic 404 to trigger responses fallback")
+	}
+}
+
+func assertErr(msg string) error {
+	return &testError{msg: msg}
+}
+
+type testError struct {
+	msg string
+}
+
+func (e *testError) Error() string { return e.msg }

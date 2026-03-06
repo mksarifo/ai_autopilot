@@ -49,6 +49,11 @@ func (r *Runtime) runAgentLoop(ctx context.Context, p loopParams, events chan<- 
 	messages = append(messages, p.History...)
 	messages = append(messages, models.Message{Role: models.RoleUser, Content: p.Prompt})
 	writeIntent := requiresWriteTools(p.Prompt, p.History)
+	if p.DisableTools {
+		// Clarification/review workflows intentionally disable tools; write intent
+		// enforcement must not block final responses in those sessions.
+		writeIntent = false
+	}
 	madeWriteToolCall := false
 	nudgedForWrite := false
 	finalSelfChecked := !p.AutoReflect
@@ -152,12 +157,24 @@ func (r *Runtime) runAgentLoop(ctx context.Context, p loopParams, events chan<- 
 				buf = append(buf, ev.Content...)
 			}
 		}
+		streamCtxErr := modelCtx.Err()
+		streamDeadlineExceeded := errors.Is(streamCtxErr, context.DeadlineExceeded)
 		modelCancel()
+		if errors.Is(streamCtxErr, context.Canceled) && ctx.Err() != nil {
+			return loopResult{}, ctx.Err()
+		}
 
 		if len(buf) == 0 {
-			r.recordModelStrike(p.State, selection.Provider, selection.Model, "empty response", p.AgentID, events)
+			reason := "empty response"
+			if streamDeadlineExceeded {
+				reason = "timeout while streaming response"
+			}
+			r.recordModelStrike(p.State, selection.Provider, selection.Model, reason, p.AgentID, events)
 			if step+1 < maxSteps {
 				continue
+			}
+			if streamDeadlineExceeded {
+				return loopResult{}, errorf(ErrorCodeModelRouting, "run_loop", "model stream timed out for agent %s", p.AgentID)
 			}
 			return loopResult{}, errorf(ErrorCodeModelContent, "run_loop", "model returned no content for agent %s", p.AgentID)
 		}
@@ -166,6 +183,18 @@ func (r *Runtime) runAgentLoop(ctx context.Context, p loopParams, events chan<- 
 		if err != nil {
 			rawText := strings.TrimSpace(string(buf))
 			if rawText != "" {
+				if streamDeadlineExceeded && isLikelyTruncatedJSONError(err) {
+					r.recordModelStrike(p.State, selection.Provider, selection.Model, "timeout while streaming response", p.AgentID, events)
+					events <- Event{
+						Type:    EventTypeStatus,
+						AgentID: p.AgentID,
+						Message: "model response timed out mid-output; retrying",
+					}
+					if step+1 < maxSteps {
+						continue
+					}
+					return loopResult{}, errorf(ErrorCodeModelRouting, "run_loop", "model stream timed out for agent %s", p.AgentID)
+				}
 				r.recordModelStrike(p.State, selection.Provider, selection.Model, "protocol-invalid envelope", p.AgentID, events)
 				r.logWarn(
 					"protocol_warning",
@@ -420,6 +449,15 @@ func (r *Runtime) runAgentLoop(ctx context.Context, p loopParams, events chan<- 
 	}
 
 	return loopResult{}, errorf(ErrorCodeMaxSteps, "run_loop", "max steps exceeded for agent %s", p.AgentID)
+}
+
+func isLikelyTruncatedJSONError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(strings.TrimSpace(err.Error()))
+	return strings.Contains(msg, "unexpected eof") ||
+		strings.Contains(msg, "unexpected end of json input")
 }
 
 func toolErrorResultEnvelope(call *ToolCallEnvelope, toolErr error) (*ToolResultEnvelope, error) {

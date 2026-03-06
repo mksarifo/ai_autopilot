@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"regexp"
 	"strings"
 
 	"autopilot/internal/models"
@@ -149,12 +150,14 @@ func containsWriteKeyword(lowerPrompt string) bool {
 		"create a file",
 		"build app",
 		"build an app",
+		"create app",
+		"create an app",
 		"generate app",
 		"scaffold",
-		"implement",
 		"modify file",
 		"edit file",
 		"update file",
+		"apply patch",
 		"hello world app",
 		"hello workd app",
 	}
@@ -163,8 +166,13 @@ func containsWriteKeyword(lowerPrompt string) bool {
 			return true
 		}
 	}
+	if implementWriteIntentPattern.MatchString(lowerPrompt) {
+		return true
+	}
 	return false
 }
+
+var implementWriteIntentPattern = regexp.MustCompile(`\bimplement\s+(?:a|an|the)?\s*(feature|endpoint|function|module|component|api)\b`)
 
 func promptRequestsFullReplacement(prompt string) bool {
 	lower := strings.ToLower(strings.TrimSpace(prompt))
@@ -177,6 +185,10 @@ func promptRequestsFullReplacement(prompt string) bool {
 		"replace the file",
 		"replace file",
 		"rewrite the file",
+		"rewrite whole file",
+		"rewrite the whole file",
+		"rewrite entire file",
+		"rewrite the entire file",
 		"recreate the file",
 		"full replacement",
 		"from scratch",
@@ -188,6 +200,10 @@ func promptRequestsFullReplacement(prompt string) bool {
 		if strings.Contains(lower, k) {
 			return true
 		}
+	}
+	if strings.Contains(lower, "rewrite") && strings.Contains(lower, "file") &&
+		(strings.Contains(lower, "whole") || strings.Contains(lower, "entire") || strings.Contains(lower, "completely")) {
+		return true
 	}
 
 	incrementalMarkers := []string{

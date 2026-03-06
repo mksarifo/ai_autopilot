@@ -53,14 +53,14 @@ func BuiltinSpecs() map[string]Spec {
 				"Do not call write_file or apply_patch directly. " + writePolicyPrompt + " " + protocolPrompt,
 			AllowedTools: []string{"project_tree", "rg_search", "read_file", "delegate_agent"},
 			MaxSteps:     10,
-			StepTimeout:  60 * time.Second,
+			StepTimeout:  90 * time.Second,
 		},
 		AgentPlanner: {
 			ID:           AgentPlanner,
 			SystemPrompt: "You are a planning specialist. " + protocolPrompt,
 			AllowedTools: []string{"project_tree", "rg_search", "read_file", "write_file", "apply_patch"},
 			MaxSteps:     8,
-			StepTimeout:  45 * time.Second,
+			StepTimeout:  90 * time.Second,
 		},
 		AgentEditor: {
 			ID: AgentEditor,

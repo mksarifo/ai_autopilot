@@ -112,6 +112,38 @@ func (r *Runtime) filterEligibleModelChain(chain []agents.ModelTarget, strikes m
 		}
 		filtered = append(filtered, target)
 	}
+
+	// Avoid dead-ending a session when every target is strike-filtered.
+	// In practice this happens with single-target agents after one transient
+	// protocol error. Retry the least-struck target as a last resort.
+	if len(filtered) == 0 {
+		fallback := chain[0]
+		fallbackKey := modelTargetKey(agentID, fallback.Provider, fallback.Model)
+		minStrikes := strikes[fallbackKey]
+		for _, target := range chain[1:] {
+			key := modelTargetKey(agentID, target.Provider, target.Model)
+			if s := strikes[key]; s < minStrikes {
+				fallback = target
+				fallbackKey = key
+				minStrikes = s
+			}
+		}
+		statusKey := "__strike_fallback__|" + agentID
+		if !skipNotified[statusKey] {
+			skipNotified[statusKey] = true
+			label := modelTargetLabel(fallback.Provider, fallback.Model)
+			msg := fmt.Sprintf("all model targets reached strike limit; retrying %s as last resort", label)
+			r.logWarn(
+				"model_strike_fallback",
+				logging.F("agent", agentID),
+				logging.F("target", label),
+				logging.F("strikes", minStrikes),
+				logging.F("limit", limit),
+			)
+			events <- Event{Type: EventTypeStatus, AgentID: agentID, Message: msg}
+		}
+		return []agents.ModelTarget{fallback}
+	}
 	return filtered
 }
 

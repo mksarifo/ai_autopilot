@@ -788,6 +788,15 @@ func normalizeToolCallArgsForTool(toolName string, raw json.RawMessage) (json.Ra
 	}
 	payload = strings.TrimSpace(payload)
 	if payload == "" {
+		if stripped, strippedOK := stripWrappedJSONField(raw); strippedOK {
+			switch toolName {
+			case "read_file", "project_tree":
+				// Allow canonicalizers to infer missing fields (for example
+				// read_file path from prompt) instead of hard-failing on
+				// empty schema-wrapper payloads.
+				return stripped, nil
+			}
+		}
 		return nil, err
 	}
 
@@ -820,6 +829,25 @@ func extractWrappedJSONString(raw json.RawMessage) (string, bool) {
 		return "", false
 	}
 	return payload, true
+}
+
+func stripWrappedJSONField(raw json.RawMessage) (json.RawMessage, bool) {
+	var obj map[string]json.RawMessage
+	if unmarshalErr := json.Unmarshal(raw, &obj); unmarshalErr != nil {
+		return nil, false
+	}
+	if _, ok := obj["json"]; !ok {
+		return nil, false
+	}
+	delete(obj, "json")
+	if len(obj) == 0 {
+		return json.RawMessage(`{}`), true
+	}
+	rebuilt, marshalErr := json.Marshal(obj)
+	if marshalErr != nil {
+		return nil, false
+	}
+	return json.RawMessage(rebuilt), true
 }
 
 func enforceWriteScope(toolName string, args json.RawMessage, prefixes []string) error {

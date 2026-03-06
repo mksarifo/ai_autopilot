@@ -148,6 +148,46 @@ func TestRouter_FirstTokenTimeoutFallsBackToNextTarget(t *testing.T) {
 	}
 }
 
+func TestRouter_StreamStartTimeoutFallsBackToNextTarget(t *testing.T) {
+	router := NewRouter()
+	router.AddClient(&fakeClient{
+		provider: "hung",
+		streamFn: func(ctx context.Context, req Request) (<-chan StreamEvent, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	})
+	router.AddClient(&fakeClient{
+		provider: "ok",
+		events:   []StreamEvent{{Kind: StreamEventKindContent, Content: "fallback"}},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	selection, err := router.Stream(ctx, []agents.ModelTarget{
+		{Provider: "hung", Model: "m1"},
+		{Provider: "ok", Model: "m2"},
+	}, Request{FirstTokenTimeout: 40 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("router.Stream: %v", err)
+	}
+	if selection.Provider != "ok" || selection.Model != "m2" {
+		t.Fatalf("unexpected selection: %+v", selection)
+	}
+	if elapsed := time.Since(start); elapsed > 350*time.Millisecond {
+		t.Fatalf("fallback took too long: %s", elapsed)
+	}
+
+	ev, ok := <-selection.Events
+	if !ok {
+		t.Fatalf("expected event from fallback target")
+	}
+	if ev.Kind != StreamEventKindContent || ev.Content != "fallback" {
+		t.Fatalf("unexpected event: %+v", ev)
+	}
+}
+
 func TestRouter_UsesTargetTemperature(t *testing.T) {
 	var gotTemp float32
 	router := NewRouter()

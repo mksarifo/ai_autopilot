@@ -87,6 +87,36 @@ func (c *scriptedProviderClient) Requests() []models.Request {
 	return out
 }
 
+type timeoutThenValidClient struct {
+	mu   sync.Mutex
+	reqs []models.Request
+}
+
+func (c *timeoutThenValidClient) Provider() string { return "fake" }
+
+func (c *timeoutThenValidClient) Stream(ctx context.Context, req models.Request) (<-chan models.StreamEvent, error) {
+	c.mu.Lock()
+	attempt := len(c.reqs)
+	c.reqs = append(c.reqs, req)
+	c.mu.Unlock()
+
+	ch := make(chan models.StreamEvent, 2)
+	if attempt == 0 {
+		go func() {
+			defer close(ch)
+			// Intentionally emit partial JSON then wait for deadline cancellation.
+			ch <- models.StreamEvent{Kind: models.StreamEventKindContent, Content: `{"type":"tool_call","id":"call_1","name":"read_file","args":{"path":"README.md"`}
+			<-ctx.Done()
+		}()
+		return ch, nil
+	}
+
+	ch <- models.StreamEvent{Kind: models.StreamEventKindContent, Content: `{"type":"final","content":"ok after timeout retry"}`}
+	ch <- models.StreamEvent{Kind: models.StreamEventKindDone}
+	close(ch)
+	return ch, nil
+}
+
 type dummyTool struct{}
 
 func (d dummyTool) Name() string { return "dummy_tool" }
@@ -193,6 +223,33 @@ func TestNormalizeToolCallArgsForTool_WriteFileRawMarkdownFallback(t *testing.T)
 	content, _ := obj["content"].(string)
 	if !strings.Contains(content, "# Requirements Document") {
 		t.Fatalf("unexpected content fallback: %#v", obj["content"])
+	}
+}
+
+func TestNormalizeToolCallArgsForTool_ReadFileEmptyJSONWrapperFallback(t *testing.T) {
+	raw := json.RawMessage(`{"json":""}`)
+	got, err := normalizeToolCallArgsForTool("read_file", raw)
+	if err != nil {
+		t.Fatalf("normalizeToolCallArgsForTool: %v", err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(got, &obj); err != nil {
+		t.Fatalf("unmarshal normalized: %v", err)
+	}
+	if len(obj) != 0 {
+		t.Fatalf("expected empty args object fallback, got %#v", obj)
+	}
+
+	canonical, err := canonicalizeToolArgs("read_file", got, "Please read autopilot/specs/demo/requirements.md first", "")
+	if err != nil {
+		t.Fatalf("canonicalizeToolArgs: %v", err)
+	}
+	var canonicalObj map[string]any
+	if err := json.Unmarshal(canonical, &canonicalObj); err != nil {
+		t.Fatalf("unmarshal canonical args: %v", err)
+	}
+	if canonicalObj["path"] != ".autopilot/specs/demo/requirements.md" {
+		t.Fatalf("expected inferred autopilot path, got %#v", canonicalObj["path"])
 	}
 }
 
@@ -652,6 +709,30 @@ func TestRequiresWriteTools_FollowUpWithoutWriteHistory(t *testing.T) {
 	}
 }
 
+func TestRequiresWriteTools_ImplementationAmbiguityFalsePositiveAvoided(t *testing.T) {
+	if requiresWriteTools("Please reduce implementation ambiguity in clarification output", nil) {
+		t.Fatalf("did not expect write intent for non-write implementation wording")
+	}
+}
+
+func TestRequiresWriteTools_ImplementFeatureIsWriteIntent(t *testing.T) {
+	if !requiresWriteTools("implement feature X with tests", nil) {
+		t.Fatalf("expected write intent for implement feature")
+	}
+}
+
+func TestRequiresWriteTools_ImplementAPIEndpointIsWriteIntent(t *testing.T) {
+	if !requiresWriteTools("implement API endpoint for health checks", nil) {
+		t.Fatalf("expected write intent for implement API endpoint")
+	}
+}
+
+func TestRequiresWriteTools_ImplementationPlanNotWriteIntent(t *testing.T) {
+	if requiresWriteTools("draft an implementation plan only", nil) {
+		t.Fatalf("did not expect write intent for implementation plan wording")
+	}
+}
+
 func TestResolveEffectiveModelChain_DefaultFallback(t *testing.T) {
 	rt := New(models.NewRouter(), tools.NewRegistry(), map[string]agents.Spec{
 		agents.AgentOrchestrator: {
@@ -958,6 +1039,79 @@ func TestRunSession_DisableToolsBlocksAnyToolCall(t *testing.T) {
 	}
 	if !sawDisableHint {
 		t.Fatalf("expected disabled tools status hint")
+	}
+}
+
+func TestRunSession_DisableToolsAllowsFinalWithoutWriteEnforcement(t *testing.T) {
+	client := &scriptedClient{responses: []string{
+		mustJSON(t, map[string]any{
+			"type":    "final",
+			"content": "Clarification complete.",
+		}),
+	}}
+
+	router := models.NewRouter()
+	router.AddClient(client)
+
+	rt := New(router, tools.NewRegistry(), map[string]agents.Spec{
+		agents.AgentOrchestrator: {
+			ID:           agents.AgentOrchestrator,
+			SystemPrompt: "orchestrate",
+			AllowedTools: []string{"read_file", "project_tree"},
+			ModelChain:   []agents.ModelTarget{{Provider: "fake", Model: "m1"}},
+			MaxSteps:     3,
+			StepTimeout:  5 * time.Second,
+		},
+	}, ".", Options{DefaultAgentID: agents.AgentOrchestrator})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	events, err := rt.RunSession(ctx, SessionParams{
+		UserInput:    "clarify request and reduce implementation ambiguity",
+		DisableTools: true,
+		AutoReflect:  false,
+		AutoRoute:    false,
+	})
+	if err != nil {
+		t.Fatalf("RunSession: %v", err)
+	}
+
+	var (
+		sawDone              bool
+		sawError             bool
+		sawWriteIntentNudge  bool
+		sawWriteRequiredFail bool
+	)
+	for ev := range events {
+		switch ev.Type {
+		case EventTypeDone:
+			sawDone = true
+		case EventTypeError:
+			sawError = true
+			if ev.Err != nil && strings.Contains(strings.ToLower(ev.Err.Error()), "without successful write operations") {
+				sawWriteRequiredFail = true
+			}
+		case EventTypeStatus:
+			if strings.Contains(strings.ToLower(ev.Message), "write intent detected") {
+				sawWriteIntentNudge = true
+			}
+			if strings.Contains(strings.ToLower(ev.Message), "without successful write operations") {
+				sawWriteRequiredFail = true
+			}
+		}
+	}
+	if !sawDone {
+		t.Fatalf("expected done event")
+	}
+	if sawError {
+		t.Fatalf("did not expect runtime error")
+	}
+	if sawWriteIntentNudge {
+		t.Fatalf("did not expect write_intent_nudge when tools are disabled")
+	}
+	if sawWriteRequiredFail {
+		t.Fatalf("did not expect write-required failure when tools are disabled")
 	}
 }
 
@@ -1343,6 +1497,121 @@ func TestRuntime_InvalidEnvelopeTriggersRetryThenSucceeds(t *testing.T) {
 	}
 	if got := reqs[1].Messages[len(reqs[1].Messages)-1].Content; !strings.Contains(got, "Protocol violation") {
 		t.Fatalf("expected protocol-repair instruction in second request")
+	}
+}
+
+func TestRuntime_SingleTargetStrikeFallbackAvoidsRoutingDeadEnd(t *testing.T) {
+	client := &scriptedClient{responses: []string{
+		"invalid envelope content",
+		`{"type":"final","content":"ok after strike fallback"}`,
+	}}
+
+	router := models.NewRouter()
+	router.AddClient(client)
+
+	rt := New(router, tools.NewRegistry(), map[string]agents.Spec{
+		agents.AgentOrchestrator: {
+			ID:           agents.AgentOrchestrator,
+			SystemPrompt: "strict JSON",
+			AllowedTools: []string{},
+			ModelChain:   []agents.ModelTarget{{Provider: "fake", Model: "m1"}},
+			MaxSteps:     3,
+			StepTimeout:  5 * time.Second,
+		},
+	}, ".", Options{
+		DefaultAgentID:      agents.AgentOrchestrator,
+		ProviderStrikeLimit: 1,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	events, err := rt.RunSession(ctx, SessionParams{UserInput: "hi"})
+	if err != nil {
+		t.Fatalf("RunSession: %v", err)
+	}
+
+	var sawDone bool
+	var sawError bool
+	var sawFallbackStatus bool
+	for ev := range events {
+		if ev.Type == EventTypeError {
+			sawError = true
+		}
+		if ev.Type == EventTypeDone {
+			sawDone = true
+		}
+		if ev.Type == EventTypeStatus && strings.Contains(ev.Message, "last resort") {
+			sawFallbackStatus = true
+		}
+	}
+	if sawError {
+		t.Fatalf("did not expect error event")
+	}
+	if !sawDone {
+		t.Fatalf("expected done event")
+	}
+	if !sawFallbackStatus {
+		t.Fatalf("expected strike fallback status event")
+	}
+}
+
+func TestRuntime_TimeoutDuringStreamingIsNotClassifiedAsProtocolError(t *testing.T) {
+	client := &timeoutThenValidClient{}
+	router := models.NewRouter()
+	router.AddClient(client)
+
+	rt := New(router, tools.NewRegistry(), map[string]agents.Spec{
+		agents.AgentOrchestrator: {
+			ID:           agents.AgentOrchestrator,
+			SystemPrompt: "strict JSON",
+			AllowedTools: []string{"read_file"},
+			ModelChain:   []agents.ModelTarget{{Provider: "fake", Model: "m1"}},
+			MaxSteps:     3,
+			StepTimeout:  20 * time.Millisecond,
+		},
+	}, ".", Options{
+		DefaultAgentID:      agents.AgentOrchestrator,
+		ProviderStrikeLimit: 2,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	events, err := rt.RunSession(ctx, SessionParams{UserInput: "summarize repo"})
+	if err != nil {
+		t.Fatalf("RunSession: %v", err)
+	}
+
+	var sawDone bool
+	var sawError bool
+	var sawTimeoutRetryStatus bool
+	var sawProtocolRetryStatus bool
+	for ev := range events {
+		if ev.Type == EventTypeDone {
+			sawDone = true
+		}
+		if ev.Type == EventTypeError {
+			sawError = true
+		}
+		if ev.Type == EventTypeStatus && strings.Contains(strings.ToLower(ev.Message), "timed out mid-output") {
+			sawTimeoutRetryStatus = true
+		}
+		if ev.Type == EventTypeStatus && strings.Contains(strings.ToLower(ev.Message), "invalid envelope; requesting strict json retry") {
+			sawProtocolRetryStatus = true
+		}
+	}
+	if sawError {
+		t.Fatalf("did not expect runtime error")
+	}
+	if !sawDone {
+		t.Fatalf("expected done event")
+	}
+	if !sawTimeoutRetryStatus {
+		t.Fatalf("expected timeout-mid-output retry status")
+	}
+	if sawProtocolRetryStatus {
+		t.Fatalf("did not expect protocol-repair status for deadline-truncated stream")
 	}
 }
 
@@ -2372,6 +2641,7 @@ func TestPromptRequestsFullReplacement(t *testing.T) {
 	}{
 		{prompt: "Create sandbox/index.html as maintenance page.", want: true},
 		{prompt: "Overwrite hello_world.py with refreshed content.", want: true},
+		{prompt: "Rewrite the whole file at .autopilot/specs/demo/design.md using write_file only.", want: true},
 		{prompt: "Now add an emoji to the string in hello_world.py", want: false},
 		{prompt: "Now create a function and call it after hello_world()", want: false},
 	}
