@@ -63,20 +63,21 @@ type ToolsConfig struct {
 }
 
 type RuntimeConfig struct {
-	DefaultAgent          string        `yaml:"default_agent"`
-	DefaultMaxSteps       int           `yaml:"default_max_steps"`
-	DefaultStepTimeout    time.Duration `yaml:"default_step_timeout"`
-	ModelTemperature      float32       `yaml:"model_temperature"`
-	FirstTokenTimeout     time.Duration `yaml:"first_token_timeout"`
-	ProviderStrikeLimit   int           `yaml:"provider_strike_limit"`
-	MaxToolCalls          int           `yaml:"max_tool_calls"`
-	ToolMinInterval       time.Duration `yaml:"tool_min_interval"`
-	SensitiveTools        []string      `yaml:"sensitive_tools"`
-	ToolConfirmTimeout    time.Duration `yaml:"tool_confirm_timeout"`
-	MaxRepeatDelegations  int           `yaml:"max_repeat_delegations"`
-	MaxRepeatedToolErrors int           `yaml:"max_repeated_tool_errors"`
-	MaxDelegateDepth      int           `yaml:"max_delegate_depth"`
-	PatchConfirmTimeout   time.Duration `yaml:"patch_confirm_timeout"`
+	DefaultAgent          string         `yaml:"default_agent"`
+	DefaultMaxSteps       int            `yaml:"default_max_steps"`
+	DefaultStepTimeout    time.Duration  `yaml:"default_step_timeout"`
+	ModelTemperature      float32        `yaml:"model_temperature"`
+	FirstTokenTimeout     time.Duration  `yaml:"first_token_timeout"`
+	ProviderStrikeLimit   int            `yaml:"provider_strike_limit"`
+	AgentParallelSpawns   map[string]int `yaml:"agent_parallel_spawns"`
+	MaxToolCalls          int            `yaml:"max_tool_calls"`
+	ToolMinInterval       time.Duration  `yaml:"tool_min_interval"`
+	SensitiveTools        []string       `yaml:"sensitive_tools"`
+	ToolConfirmTimeout    time.Duration  `yaml:"tool_confirm_timeout"`
+	MaxRepeatDelegations  int            `yaml:"max_repeat_delegations"`
+	MaxRepeatedToolErrors int            `yaml:"max_repeated_tool_errors"`
+	MaxDelegateDepth      int            `yaml:"max_delegate_depth"`
+	PatchConfirmTimeout   time.Duration  `yaml:"patch_confirm_timeout"`
 }
 
 type TUIConfig struct {
@@ -138,6 +139,7 @@ func Default() Config {
 			ModelTemperature:      0.2,
 			FirstTokenTimeout:     4 * time.Second,
 			ProviderStrikeLimit:   1,
+			AgentParallelSpawns:   map[string]int{agents.AgentEditor: 2},
 			MaxToolCalls:          80,
 			ToolMinInterval:       0,
 			SensitiveTools:        []string{"run_cmd"},
@@ -208,6 +210,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Runtime.ProviderStrikeLimit <= 0 {
 		c.Runtime.ProviderStrikeLimit = 1
+	}
+	if c.Runtime.AgentParallelSpawns == nil {
+		c.Runtime.AgentParallelSpawns = Default().Runtime.AgentParallelSpawns
 	}
 	if c.Runtime.MaxToolCalls <= 0 {
 		c.Runtime.MaxToolCalls = 80
@@ -317,6 +322,14 @@ func (c *Config) Validate() error {
 	}
 	if c.Runtime.ProviderStrikeLimit < 1 {
 		return fmt.Errorf("runtime.provider_strike_limit must be >= 1")
+	}
+	for agentID, limit := range c.Runtime.AgentParallelSpawns {
+		if strings.TrimSpace(agentID) == "" {
+			return fmt.Errorf("runtime.agent_parallel_spawns has empty agent id")
+		}
+		if limit < 1 {
+			return fmt.Errorf("runtime.agent_parallel_spawns.%s must be >= 1", agentID)
+		}
 	}
 	if c.Runtime.MaxToolCalls < 1 {
 		return fmt.Errorf("runtime.max_tool_calls must be >= 1")

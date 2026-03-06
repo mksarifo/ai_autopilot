@@ -137,6 +137,7 @@ type model struct {
 	openToolStackByAgent  map[string][]string
 	openToolByAgentCallID map[string][]string
 	delegateParentByDepth map[int]string
+	activeSessionsByAgent map[string]int
 
 	slashOpen          bool
 	slashQuery         string
@@ -266,6 +267,7 @@ func Run(rt *runtime.Runtime, opts Options) error {
 		openToolStackByAgent:  make(map[string][]string),
 		openToolByAgentCallID: make(map[string][]string),
 		delegateParentByDepth: make(map[int]string),
+		activeSessionsByAgent: make(map[string]int),
 		slashMatches:          commandCatalog(),
 		agentIDs:              opts.AgentIDs,
 		specCtl:               opts.SpecController,
@@ -556,6 +558,22 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.appendTool(fmt.Sprintf("model: %s/%s (step %d)", m.modelProvider, m.modelName, m.modelStep))
 			}
 
+		case runtime.EventTypeSession:
+			agentID := fallbackAgent(ev.AgentID, m.opts.DefaultAgentID)
+			switch strings.ToLower(strings.TrimSpace(ev.SessionAction)) {
+			case "start":
+				m.activeSessionsByAgent[agentID]++
+			case "done", "error":
+				if n := m.activeSessionsByAgent[agentID]; n > 1 {
+					m.activeSessionsByAgent[agentID] = n - 1
+				} else {
+					delete(m.activeSessionsByAgent, agentID)
+				}
+			}
+			if active := formatActiveAgents(m.activeSessionsByAgent); active != "" {
+				m.appendTool("parallel active: " + active)
+			}
+
 		case runtime.EventTypeEnvelope:
 			if ev.Envelope != nil {
 				if ev.Envelope.ToolCall != nil {
@@ -710,6 +728,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.input.Placeholder = "Ask the agent..."
 		m.pendingUser = ""
 		m.cancel = nil
+		m.activeSessionsByAgent = make(map[string]int)
 		m.syncSpecGateNotice()
 		return m, nil
 	}
@@ -974,6 +993,9 @@ func (m model) renderTopBar(width int) string {
 			parts = append(parts, badgeRunStyle.Render("spec executing"))
 		}
 	}
+	if active := formatActiveAgents(m.activeSessionsByAgent); active != "" {
+		parts = append(parts, badgeRunStyle.Render("active "+active))
+	}
 	if m.healthDegraded {
 		parts = append(parts, badgeDangerStyle.Render("health degraded"))
 	} else if len(m.startupHealth) > 0 {
@@ -1019,6 +1041,32 @@ func joinStyledParts(maxWidth int, sep string, parts []string) string {
 	return out
 }
 
+func formatActiveAgents(active map[string]int) string {
+	if len(active) == 0 {
+		return ""
+	}
+	type pair struct {
+		id    string
+		count int
+	}
+	items := make([]pair, 0, len(active))
+	for id, count := range active {
+		if strings.TrimSpace(id) == "" || count <= 0 {
+			continue
+		}
+		items = append(items, pair{id: id, count: count})
+	}
+	if len(items) == 0 {
+		return ""
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].id < items[j].id })
+	parts := make([]string, 0, len(items))
+	for _, it := range items {
+		parts = append(parts, fmt.Sprintf("%s×%d", it.id, it.count))
+	}
+	return strings.Join(parts, ",")
+}
+
 func enforceMaxWidth(rendered string, maxWidth int) string {
 	if maxWidth <= 0 || rendered == "" {
 		return rendered
@@ -1029,6 +1077,14 @@ func enforceMaxWidth(rendered string, maxWidth int) string {
 		lines[i] = limiter.Render(lines[i])
 	}
 	return strings.Join(lines, "\n")
+}
+
+func valueOrDash(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return "-"
+	}
+	return v
 }
 
 func (m *model) applyStartupHealth() {
@@ -1910,6 +1966,7 @@ func (m *model) startSession(query string) tea.Cmd {
 	m.pendingUser = query
 	m.running = true
 	m.status = "Running"
+	m.activeSessionsByAgent = map[string]int{agentID: 1}
 	m.chatScroll = 0
 	m.input.SetValue("")
 	m.logInfo(
@@ -1971,6 +2028,7 @@ func (m *model) startSpecOperation(label string, userPrompt string, fn func(cont
 	}
 	m.running = true
 	m.status = "Running"
+	m.activeSessionsByAgent = make(map[string]int)
 	m.input.SetValue("")
 	m.rawStream = ""
 	m.streamMsgIdx = -1
@@ -2196,20 +2254,32 @@ func (m *model) executeSlashCommand(cmd ParsedCommand) tea.Cmd {
 		case "status":
 			m.refreshSpecState()
 			st := m.specState
-			m.messages = append(m.messages, chatMessage{Role: "system", Content: fmt.Sprintf(
-				"Spec status: phase=%s feature=%s armed=%t awaiting_qa=%t awaiting_approval=%t awaiting_feedback=%t awaiting_start=%t question=%d/%d current_task=%s error=%s",
-				st.Phase,
-				st.FeatureName,
-				st.Armed,
-				st.AwaitingClarificationQA,
-				st.AwaitingApproval,
-				st.AwaitingFeedback,
-				st.AwaitingStartConfirmation,
-				clamp(st.ClarificationQuestionIdx+1, 1, max(1, len(st.ClarificationQuestions))),
-				max(1, len(st.ClarificationQuestions)),
-				st.CurrentTaskID,
-				st.LastError,
-			)})
+			gate := "none"
+			switch {
+			case st.AwaitingClarificationQA:
+				gate = "clarification_answer"
+			case st.AwaitingApproval:
+				gate = "review_approval"
+			case st.AwaitingFeedback:
+				gate = "feedback"
+			case st.AwaitingStartConfirmation:
+				gate = "start_confirmation"
+			}
+			lines := []string{
+				"Spec Status",
+				fmt.Sprintf("- Feature: %s", valueOrDash(st.FeatureName)),
+				fmt.Sprintf("- Phase: %s", st.Phase),
+				fmt.Sprintf("- Mode: %s", st.Mode),
+				fmt.Sprintf("- Workspace: %s", valueOrDash(st.Workspace)),
+				fmt.Sprintf("- Active: %t", st.Active),
+				fmt.Sprintf("- Armed: %t", st.Armed),
+				fmt.Sprintf("- Pending Gate: %s", gate),
+				fmt.Sprintf("- Clarification Progress: %d/%d", clamp(st.ClarificationQuestionIdx+1, 1, max(1, len(st.ClarificationQuestions))), max(1, len(st.ClarificationQuestions))),
+				fmt.Sprintf("- Current Task: %s", valueOrDash(st.CurrentTaskID)),
+				fmt.Sprintf("- Last Error: %s", valueOrDash(st.LastError)),
+				fmt.Sprintf("- Active Sessions: %s", valueOrDash(formatActiveAgents(m.activeSessionsByAgent))),
+			}
+			m.messages = append(m.messages, chatMessage{Role: "system", Content: strings.Join(lines, "\n")})
 			m.status = "Spec status shown"
 			return nil
 		case "stop":

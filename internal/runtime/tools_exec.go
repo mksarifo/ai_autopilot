@@ -64,6 +64,10 @@ func (r *Runtime) executeToolCall(ctx context.Context, p loopParams, spec agents
 	if err != nil {
 		return nil, false, wrap(ErrorCodeToolArgs, "execute_tool_call", err)
 	}
+	normalizedArgs, err = relativizeAbsoluteToolPaths(callName, normalizedArgs, p.WorkspaceRoot)
+	if err != nil {
+		return nil, false, wrap(ErrorCodeToolArgs, "execute_tool_call", err)
+	}
 	normalizedArgs, adjusted, err := alignToolArgsToWriteScope(callName, normalizedArgs, p.WriteScopePrefixes)
 	if err != nil {
 		return nil, false, wrap(ErrorCodeToolArgs, "execute_tool_call", err)
@@ -76,6 +80,9 @@ func (r *Runtime) executeToolCall(ctx context.Context, p loopParams, spec agents
 		}
 	}
 	if err := enforceWriteScope(callName, normalizedArgs, p.WriteScopePrefixes); err != nil {
+		return nil, false, errorf(ErrorCodeToolNotAllowed, "execute_tool_call", "%v", err)
+	}
+	if err := enforceBlockedWriteScope(callName, normalizedArgs, p.BlockedWritePrefixes); err != nil {
 		return nil, false, errorf(ErrorCodeToolNotAllowed, "execute_tool_call", "%v", err)
 	}
 	callCopy := *call
@@ -732,20 +739,21 @@ func (r *Runtime) executeDelegateAgent(ctx context.Context, p loopParams, call *
 	)
 	childHistory := isolateDelegateHistory(p.History)
 	childResult, err := r.runAgentLoop(ctx, loopParams{
-		AgentID:            args.AgentID,
-		Prompt:             delegatePrompt,
-		Depth:              p.Depth + 1,
-		LoopID:             "",
-		WorkspaceRel:       p.WorkspaceRel,
-		WorkspaceRoot:      p.WorkspaceRoot,
-		History:            childHistory,
-		PatchDecisions:     p.PatchDecisions,
-		ToolApprovals:      p.ToolApprovals,
-		AutoReflect:        p.AutoReflect,
-		DisableDelegation:  p.DisableDelegation,
-		DisableTools:       p.DisableTools,
-		WriteScopePrefixes: p.WriteScopePrefixes,
-		State:              p.State,
+		AgentID:              args.AgentID,
+		Prompt:               delegatePrompt,
+		Depth:                p.Depth + 1,
+		LoopID:               "",
+		WorkspaceRel:         p.WorkspaceRel,
+		WorkspaceRoot:        p.WorkspaceRoot,
+		History:              childHistory,
+		PatchDecisions:       p.PatchDecisions,
+		ToolApprovals:        p.ToolApprovals,
+		AutoReflect:          p.AutoReflect,
+		DisableDelegation:    p.DisableDelegation,
+		DisableTools:         p.DisableTools,
+		WriteScopePrefixes:   p.WriteScopePrefixes,
+		BlockedWritePrefixes: p.BlockedWritePrefixes,
+		State:                p.State,
 	}, events)
 	if err != nil {
 		failure := strings.TrimSpace(err.Error())
@@ -839,6 +847,33 @@ func enforceWriteScope(toolName string, args json.RawMessage, prefixes []string)
 	return nil
 }
 
+func enforceBlockedWriteScope(toolName string, args json.RawMessage, blocked []string) error {
+	if len(blocked) == 0 {
+		return nil
+	}
+	switch toolName {
+	case "write_file":
+		path, err := extractWritePath(args)
+		if err != nil {
+			return err
+		}
+		if isPathInPrefixes(path, blocked) {
+			return fmt.Errorf("path %q is blocked for writes: [%s]", path, strings.Join(blocked, ", "))
+		}
+	case "apply_patch":
+		paths, err := extractApplyPatchPaths(args)
+		if err != nil {
+			return err
+		}
+		for _, p := range paths {
+			if isPathInPrefixes(p, blocked) {
+				return fmt.Errorf("path %q is blocked for writes: [%s]", p, strings.Join(blocked, ", "))
+			}
+		}
+	}
+	return nil
+}
+
 func extractWritePath(args json.RawMessage) (string, error) {
 	var obj map[string]any
 	if err := json.Unmarshal(args, &obj); err != nil {
@@ -913,6 +948,103 @@ func ensurePathInPrefixes(path string, prefixes []string) error {
 		}
 	}
 	return fmt.Errorf("path %q is outside allowed write scope: [%s]", path, strings.Join(prefixes, ", "))
+}
+
+func isPathInPrefixes(path string, prefixes []string) bool {
+	p := filepath.ToSlash(filepath.Clean(strings.TrimSpace(path)))
+	p = strings.TrimPrefix(p, "./")
+	p = strings.Trim(p, "/")
+	if p == "" || p == "." {
+		return false
+	}
+	for _, prefix := range prefixes {
+		pr := filepath.ToSlash(filepath.Clean(strings.TrimSpace(prefix)))
+		pr = strings.TrimPrefix(pr, "./")
+		pr = strings.Trim(pr, "/")
+		if pr == "" || pr == "." {
+			return true
+		}
+		if p == pr || strings.HasPrefix(p, pr+"/") {
+			return true
+		}
+		if strings.HasPrefix(pr, ".") {
+			alias := strings.TrimPrefix(pr, ".")
+			if alias != "" && (p == alias || strings.HasPrefix(p, alias+"/")) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func relativizeAbsoluteToolPaths(toolName string, raw json.RawMessage, workspaceRoot string) (json.RawMessage, error) {
+	if strings.TrimSpace(workspaceRoot) == "" {
+		return raw, nil
+	}
+	switch toolName {
+	case "read_file", "write_file", "apply_patch":
+		var obj map[string]any
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			return nil, fmt.Errorf("decode %s args: %w", toolName, err)
+		}
+		path, _ := obj["path"].(string)
+		rel, changed, err := absolutetoRepoRelative(path, workspaceRoot)
+		if err != nil {
+			return nil, err
+		}
+		if changed {
+			obj["path"] = rel
+			rebuilt, err := json.Marshal(obj)
+			if err != nil {
+				return nil, fmt.Errorf("encode %s args: %w", toolName, err)
+			}
+			return json.RawMessage(rebuilt), nil
+		}
+	case "rg_search":
+		var args struct {
+			Pattern    string   `json:"pattern"`
+			Glob       string   `json:"glob,omitempty"`
+			Paths      []string `json:"paths,omitempty"`
+			MaxResults int      `json:"max_results,omitempty"`
+		}
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return nil, fmt.Errorf("decode rg_search args: %w", err)
+		}
+		changed := false
+		for i, p := range args.Paths {
+			rel, pathChanged, err := absolutetoRepoRelative(p, workspaceRoot)
+			if err != nil {
+				return nil, err
+			}
+			if pathChanged {
+				args.Paths[i] = rel
+				changed = true
+			}
+		}
+		if changed {
+			rebuilt, err := json.Marshal(args)
+			if err != nil {
+				return nil, fmt.Errorf("encode rg_search args: %w", err)
+			}
+			return json.RawMessage(rebuilt), nil
+		}
+	}
+	return raw, nil
+}
+
+func absolutetoRepoRelative(path, workspaceRoot string) (string, bool, error) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return path, false, nil
+	}
+	if !filepath.IsAbs(path) {
+		return path, false, nil
+	}
+	rel, err := tools.ToRepoRelative(workspaceRoot, path)
+	if err != nil {
+		return "", false, fmt.Errorf("absolute path %q is outside workspace", path)
+	}
+	return rel, true, nil
 }
 
 func alignToolArgsToWriteScope(toolName string, raw json.RawMessage, prefixes []string) (json.RawMessage, bool, error) {

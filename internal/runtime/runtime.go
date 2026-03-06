@@ -175,19 +175,21 @@ func (r *Runtime) RunSession(ctx context.Context, params SessionParams) (<-chan 
 			logging.F("workspace", workspaceRel),
 			logging.F("prompt_len", len(params.UserInput)),
 		)
+		events <- Event{Type: EventTypeSession, AgentID: agentID, SessionAction: "start"}
 		loopOut, err := r.runAgentLoop(ctx, loopParams{
-			AgentID:            agentID,
-			Prompt:             params.UserInput,
-			Depth:              0,
-			WorkspaceRel:       workspaceRel,
-			WorkspaceRoot:      workspaceRoot,
-			History:            sanitizeHistory(params.History),
-			PatchDecisions:     params.PatchDecisions,
-			ToolApprovals:      params.ToolApprovals,
-			AutoReflect:        params.AutoReflect,
-			DisableDelegation:  params.DisableDelegation,
-			DisableTools:       params.DisableTools,
-			WriteScopePrefixes: sanitizeWriteScopePrefixes(params.WriteScopePrefixes),
+			AgentID:              agentID,
+			Prompt:               params.UserInput,
+			Depth:                0,
+			WorkspaceRel:         workspaceRel,
+			WorkspaceRoot:        workspaceRoot,
+			History:              sanitizeHistory(params.History),
+			PatchDecisions:       params.PatchDecisions,
+			ToolApprovals:        params.ToolApprovals,
+			AutoReflect:          params.AutoReflect,
+			DisableDelegation:    params.DisableDelegation,
+			DisableTools:         params.DisableTools,
+			WriteScopePrefixes:   sanitizeWriteScopePrefixes(params.WriteScopePrefixes),
+			BlockedWritePrefixes: sanitizeWriteScopePrefixes(params.BlockedWritePrefixes),
 			State: &sessionState{
 				Strikes:               make(map[string]int),
 				SkipNotified:          make(map[string]bool),
@@ -218,6 +220,7 @@ func (r *Runtime) RunSession(ctx context.Context, params SessionParams) (<-chan 
 					logging.F("err", err),
 				)
 			}
+			events <- Event{Type: EventTypeSession, AgentID: agentID, SessionAction: "error"}
 			events <- Event{Type: EventTypeError, AgentID: agentID, Err: err}
 			return
 		}
@@ -226,6 +229,7 @@ func (r *Runtime) RunSession(ctx context.Context, params SessionParams) (<-chan 
 			logging.F("agent", agentID),
 			logging.F("workspace", workspaceRel),
 		)
+		events <- Event{Type: EventTypeSession, AgentID: agentID, SessionAction: "done"}
 		events <- Event{Type: EventTypeDone, AgentID: agentID, Content: loopOut.FinalContent}
 	}()
 

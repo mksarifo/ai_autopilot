@@ -574,6 +574,7 @@ func buildTaskExecutionPrompt(requirementsPath, designPath, tasksPath string, ta
 	b.WriteString("Execution rules:\n")
 	b.WriteString("- Implement code changes for this task only.\n")
 	b.WriteString("- Do not edit tasks.md status markers.\n")
+	b.WriteString("- Never write to .autopilot/specs/ documents during task execution.\n")
 	b.WriteString("- Avoid repeating the same failing tool call.\n")
 	b.WriteString("- If write_file reports existing file conflict, use apply_patch or overwrite=true explicitly.\n")
 	b.WriteString("- After successful writes/tests, return final immediately.\n")

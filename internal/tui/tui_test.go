@@ -39,6 +39,7 @@ func newTestModel() model {
 		openToolStackByAgent:  map[string][]string{},
 		openToolByAgentCallID: map[string][]string{},
 		delegateParentByDepth: map[int]string{},
+		activeSessionsByAgent: map[string]int{},
 	}
 }
 

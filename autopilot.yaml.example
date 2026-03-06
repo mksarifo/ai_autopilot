@@ -35,6 +35,8 @@ runtime:
   model_temperature: 0.2
   first_token_timeout: 4s
   provider_strike_limit: 1
+  agent_parallel_spawns:
+    editor: 2
   max_tool_calls: 80
   tool_min_interval: 0s
   sensitive_tools:

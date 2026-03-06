@@ -6,7 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -98,6 +102,9 @@ func (t *RgSearchTool) Call(ctx context.Context, repoRoot string, rawArgs json.R
 		return nil, fmt.Errorf("stderr pipe: %w", err)
 	}
 	if err := cmd.Start(); err != nil {
+		if isExecutableNotFound(err) {
+			return t.portableSearch(rgCtx, repoRoot, args)
+		}
 		return nil, fmt.Errorf("start rg: %w", err)
 	}
 
@@ -141,6 +148,138 @@ func (t *RgSearchTool) Call(ctx context.Context, repoRoot string, rawArgs json.R
 	}
 
 	return result, nil
+}
+
+func isExecutableNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	var execErr *exec.Error
+	if errors.As(err, &execErr) && errors.Is(execErr.Err, exec.ErrNotFound) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "executable file not found")
+}
+
+var errSearchStopped = errors.New("search stopped")
+
+func (t *RgSearchTool) portableSearch(ctx context.Context, repoRoot string, args RgSearchArgs) (RgSearchResult, error) {
+	re, err := regexp.Compile(args.Pattern)
+	if err != nil {
+		return RgSearchResult{}, fmt.Errorf("compile pattern: %w", err)
+	}
+	searchPaths := args.Paths
+	if len(searchPaths) == 0 {
+		searchPaths = []string{"."}
+	}
+	result := RgSearchResult{Matches: make([]RgMatch, 0, min(args.MaxResults, 32))}
+	for _, rel := range searchPaths {
+		select {
+		case <-ctx.Done():
+			return result, ctx.Err()
+		default:
+		}
+		if strings.TrimSpace(rel) == "" {
+			continue
+		}
+		root, err := ResolvePath(repoRoot, rel)
+		if err != nil {
+			return result, fmt.Errorf("invalid search path %q: %w", rel, err)
+		}
+		walkErr := filepath.WalkDir(root, func(path string, d os.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			default:
+			}
+			if d.IsDir() {
+				name := d.Name()
+				if name == ".git" || name == "node_modules" {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			relPath, err := ToRepoRelative(repoRoot, path)
+			if err != nil {
+				return nil
+			}
+			if args.Glob != "" {
+				match, _ := filepath.Match(args.Glob, relPath)
+				if !match {
+					match, _ = filepath.Match(args.Glob, filepath.Base(relPath))
+				}
+				if !match {
+					return nil
+				}
+			}
+			if isBinaryFile(path) {
+				return nil
+			}
+			f, err := os.Open(path)
+			if err != nil {
+				return nil
+			}
+			defer f.Close()
+			sc := bufio.NewScanner(f)
+			sc.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+			lineNum := 0
+			for sc.Scan() {
+				lineNum++
+				line := sc.Text()
+				loc := re.FindStringIndex(line)
+				if loc == nil {
+					continue
+				}
+				result.Matches = append(result.Matches, RgMatch{
+					File:   filepath.ToSlash(relPath),
+					Line:   lineNum,
+					Column: loc[0] + 1,
+					Text:   line,
+				})
+				if len(result.Matches) >= args.MaxResults {
+					result.Truncated = true
+					return errSearchStopped
+				}
+			}
+			return nil
+		})
+		if walkErr != nil {
+			if errors.Is(walkErr, errSearchStopped) {
+				return result, nil
+			}
+			if errors.Is(walkErr, context.DeadlineExceeded) || errors.Is(walkErr, context.Canceled) {
+				return result, walkErr
+			}
+			return result, fmt.Errorf("portable search failed: %w", walkErr)
+		}
+	}
+	return result, nil
+}
+
+func isBinaryFile(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	buf := make([]byte, 8192)
+	n, err := f.Read(buf)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return false
+	}
+	if n == 0 {
+		return false
+	}
+	for _, b := range buf[:n] {
+		if b == 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // ripgrepJSONEvent is a minimal subset of the --json output schema.

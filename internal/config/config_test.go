@@ -108,6 +108,9 @@ func TestDefaultRuntimeReliabilityValues(t *testing.T) {
 	if cfg.Runtime.ProviderStrikeLimit != 1 {
 		t.Fatalf("unexpected provider_strike_limit: %d", cfg.Runtime.ProviderStrikeLimit)
 	}
+	if cfg.Runtime.AgentParallelSpawns[agents.AgentEditor] != 2 {
+		t.Fatalf("unexpected agent_parallel_spawns.editor: %d", cfg.Runtime.AgentParallelSpawns[agents.AgentEditor])
+	}
 	if cfg.Runtime.ToolConfirmTimeout != 90*time.Second {
 		t.Fatalf("unexpected tool_confirm_timeout: %s", cfg.Runtime.ToolConfirmTimeout)
 	}
@@ -134,6 +137,12 @@ func TestValidateRuntimeReliabilityBounds(t *testing.T) {
 	cfg.Runtime.ProviderStrikeLimit = 0
 	if err := cfg.Validate(); err == nil {
 		t.Fatalf("expected validation error for provider_strike_limit")
+	}
+
+	cfg = Default()
+	cfg.Runtime.AgentParallelSpawns = map[string]int{agents.AgentEditor: 0}
+	if err := cfg.Validate(); err == nil {
+		t.Fatalf("expected validation error for agent_parallel_spawns")
 	}
 
 	cfg = Default()

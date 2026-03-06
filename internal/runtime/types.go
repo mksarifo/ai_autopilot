@@ -19,6 +19,7 @@ const (
 	EventTypeTool         EventType = "tool"
 	EventTypeToolConfirm  EventType = "tool_confirm"
 	EventTypeModel        EventType = "model"
+	EventTypeSession      EventType = "session"
 	EventTypePatchPreview EventType = "patch_preview"
 	EventTypeAgentSwitch  EventType = "agent_switch"
 	EventTypeStatus       EventType = "status"
@@ -41,6 +42,7 @@ type Event struct {
 	PatchID       string
 	PatchPreview  any
 	Message       string
+	SessionAction string
 	Err           error
 }
 
@@ -94,6 +96,8 @@ type SessionParams struct {
 	// WriteScopePrefixes constrains write-capable tools to repo-relative prefixes.
 	// Empty means unrestricted (subject to normal repo sandboxing).
 	WriteScopePrefixes []string
+	// BlockedWritePrefixes denies writes to these repo-relative prefixes.
+	BlockedWritePrefixes []string
 }
 
 // Runtime owns orchestration over model clients and tools.
@@ -121,20 +125,21 @@ type Runtime struct {
 }
 
 type loopParams struct {
-	AgentID            string
-	Prompt             string
-	Depth              int
-	LoopID             string
-	WorkspaceRel       string
-	WorkspaceRoot      string
-	History            []models.Message
-	PatchDecisions     <-chan PatchDecision
-	ToolApprovals      <-chan ToolApproval
-	AutoReflect        bool
-	DisableDelegation  bool
-	DisableTools       bool
-	WriteScopePrefixes []string
-	State              *sessionState
+	AgentID              string
+	Prompt               string
+	Depth                int
+	LoopID               string
+	WorkspaceRel         string
+	WorkspaceRoot        string
+	History              []models.Message
+	PatchDecisions       <-chan PatchDecision
+	ToolApprovals        <-chan ToolApproval
+	AutoReflect          bool
+	DisableDelegation    bool
+	DisableTools         bool
+	WriteScopePrefixes   []string
+	BlockedWritePrefixes []string
+	State                *sessionState
 }
 
 type loopResult struct {

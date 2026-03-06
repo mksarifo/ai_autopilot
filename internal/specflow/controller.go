@@ -24,8 +24,10 @@ type Controller struct {
 	mu                      sync.Mutex
 	armedByWorkspace        map[string]bool
 	selectedFeatureByWS     map[string]string
+	runningOpByWorkspace    map[string]bool
 	maxTaskAttemptsPerTask  int
 	maxParallelTaskWorkers  int
+	maxParallelSpawnByAgent map[string]int
 	maxDocValidationRepairs int
 }
 
@@ -36,10 +38,29 @@ func NewController(rt *runtime.Runtime, repoRoot string, logger *logging.Logger)
 		logger:                  logger,
 		armedByWorkspace:        make(map[string]bool),
 		selectedFeatureByWS:     make(map[string]string),
+		runningOpByWorkspace:    make(map[string]bool),
 		maxTaskAttemptsPerTask:  3,
 		maxParallelTaskWorkers:  3,
+		maxParallelSpawnByAgent: map[string]int{agents.AgentEditor: 2},
 		maxDocValidationRepairs: 2,
 	}
+}
+
+func (c *Controller) SetAgentParallelSpawnLimits(limits map[string]int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	next := make(map[string]int)
+	for agentID, limit := range limits {
+		id := strings.TrimSpace(agentID)
+		if id == "" || limit <= 0 {
+			continue
+		}
+		next[id] = limit
+	}
+	if len(next) == 0 {
+		next[agents.AgentEditor] = 2
+	}
+	c.maxParallelSpawnByAgent = next
 }
 
 func (c *Controller) logInfo(msg string, fields ...logging.Field) {
@@ -67,10 +88,24 @@ func (c *Controller) emitStatus(out chan<- runtime.Event, phase Phase, feature s
 	out <- runtime.Event{Type: runtime.EventTypeStatus, AgentID: agents.AgentOrchestrator, Message: prefix}
 }
 
-func (c *Controller) runOperation(ctx context.Context, fn func(chan<- runtime.Event) error) (<-chan runtime.Event, error) {
+func (c *Controller) runOperation(ctx context.Context, workspace string, fn func(chan<- runtime.Event) error) (<-chan runtime.Event, error) {
+	workspace = normalizeWorkspace(workspace)
+	c.mu.Lock()
+	if c.runningOpByWorkspace[workspace] {
+		c.mu.Unlock()
+		return nil, fmt.Errorf("a spec operation is already running for workspace %q", workspace)
+	}
+	c.runningOpByWorkspace[workspace] = true
+	c.mu.Unlock()
+
 	ch := make(chan runtime.Event, 64)
 	go func() {
 		defer close(ch)
+		defer func() {
+			c.mu.Lock()
+			delete(c.runningOpByWorkspace, workspace)
+			c.mu.Unlock()
+		}()
 		if err := fn(ch); err != nil {
 			ch <- runtime.Event{Type: runtime.EventTypeError, AgentID: agents.AgentOrchestrator, Err: err}
 		}
@@ -243,7 +278,7 @@ func (c *Controller) Start(ctx context.Context, workspace, prompt string) (<-cha
 	c.mu.Unlock()
 
 	c.logInfo("spec_start", logging.F("workspace", wsRel), logging.F("feature", featureName))
-	return c.runOperation(ctx, func(out chan<- runtime.Event) error {
+	return c.runOperation(ctx, wsRel, func(out chan<- runtime.Event) error {
 		final, err := c.runClarification(ctx, out, wsRel, prompt, "", "")
 		if err != nil {
 			return c.markFailed(workspaceRoot, wsRel, featureName, PhaseClarification, err)
@@ -291,7 +326,7 @@ func (c *Controller) Resume(ctx context.Context, workspace string) (<-chan runti
 		return nil, err
 	}
 
-	return c.runOperation(ctx, func(out chan<- runtime.Event) error {
+	return c.runOperation(ctx, wsRel, func(out chan<- runtime.Event) error {
 		switch {
 		case st.Armed || st.Phase == PhaseArmed:
 			c.emitStatus(out, PhaseArmed, st.FeatureName, "Spec mode is armed. Enter a prompt to start.")
@@ -326,7 +361,7 @@ func (c *Controller) Approve(ctx context.Context, workspace string) (<-chan runt
 		return nil, err
 	}
 
-	return c.runOperation(ctx, func(out chan<- runtime.Event) error {
+	return c.runOperation(ctx, wsRel, func(out chan<- runtime.Event) error {
 		c.mu.Lock()
 		st, _, err := c.loadFeatureStateLocked(workspaceRoot, wsRel)
 		c.mu.Unlock()
@@ -422,7 +457,7 @@ func (c *Controller) SubmitFeedback(ctx context.Context, workspace, feedback str
 		return nil, err
 	}
 
-	return c.runOperation(ctx, func(out chan<- runtime.Event) error {
+	return c.runOperation(ctx, wsRel, func(out chan<- runtime.Event) error {
 		c.mu.Lock()
 		st, _, err := c.loadFeatureStateLocked(workspaceRoot, wsRel)
 		c.mu.Unlock()
@@ -628,7 +663,7 @@ func (c *Controller) generateDocWithValidation(
 
 	var lastErr error
 	for attempt := 1; attempt <= c.maxDocValidationRepairs; attempt++ {
-		if _, err := c.runAgent(ctx, out, workspaceRel, agentID, prompt, nil, []string{specDocWritePrefix(featureName)}, false); err != nil {
+		if _, err := c.runAgent(ctx, out, workspaceRel, agentID, prompt, nil, []string{specDocWritePrefix(featureName)}, nil, false); err != nil {
 			lastErr = err
 			c.emitStatus(out, phase, featureName, fmt.Sprintf("generation failed (attempt %d/%d): %v", attempt, c.maxDocValidationRepairs, err))
 			prompt = fmt.Sprintf(
@@ -785,7 +820,7 @@ func (c *Controller) executeTasksLoop(ctx context.Context, out chan<- runtime.Ev
 			}
 			c.emitStatus(out, PhaseExecuting, featureName, fmt.Sprintf("Executing parallel tasks [%s]: %s", group, joinTaskNumbers(batch)))
 		}
-		results := c.runTaskBatch(ctx, out, workspaceRoot, wsRel, featureName, reqRel, designRel, tasksRel, batch)
+		results := c.runTaskBatch(ctx, out, workspaceRoot, wsRel, featureName, agents.AgentEditor, reqRel, designRel, tasksRel, batch)
 
 		succeeded := make([]string, 0, len(results))
 		failed := make([]taskRunResult, 0)
@@ -840,6 +875,7 @@ func (c *Controller) runTaskBatch(
 	ctx context.Context,
 	out chan<- runtime.Event,
 	workspaceRoot, wsRel, featureName string,
+	agentID string,
 	reqRel, designRel, tasksRel string,
 	batch []taskItem,
 ) []taskRunResult {
@@ -847,6 +883,13 @@ func (c *Controller) runTaskBatch(
 		return nil
 	}
 	workers := c.maxParallelTaskWorkers
+	c.mu.Lock()
+	if c.maxParallelSpawnByAgent != nil {
+		if perAgent := c.maxParallelSpawnByAgent[strings.TrimSpace(agentID)]; perAgent > 0 && perAgent < workers {
+			workers = perAgent
+		}
+	}
+	c.mu.Unlock()
 	if workers <= 0 {
 		workers = 1
 	}
@@ -900,7 +943,17 @@ func (c *Controller) runTaskWithRetry(
 	for attempts < c.maxTaskAttemptsPerTask {
 		attempts++
 		prompt := buildTaskExecutionPrompt(reqRel, designRel, tasksRel, task, attempts, lastErr)
-		_, runErr := c.runAgent(ctx, out, wsRel, agents.AgentEditor, prompt, nil, nil, false)
+		_, runErr := c.runAgent(
+			ctx,
+			out,
+			wsRel,
+			agents.AgentEditor,
+			prompt,
+			nil,
+			nil,
+			[]string{filepath.ToSlash(filepath.Join(".autopilot", "specs"))},
+			false,
+		)
 		if runErr == nil {
 			return nil
 		}
@@ -1032,18 +1085,20 @@ func (c *Controller) runAgent(
 	workspaceRel, agentID, prompt string,
 	history []models.Message,
 	writeScopePrefixes []string,
+	blockedWritePrefixes []string,
 	disableTools bool,
 ) (string, error) {
 	events, err := c.rt.RunSession(ctx, runtime.SessionParams{
-		UserInput:          prompt,
-		AgentID:            agentID,
-		Workspace:          workspaceRel,
-		History:            history,
-		AutoRoute:          false,
-		AutoReflect:        false,
-		DisableDelegation:  true,
-		DisableTools:       disableTools,
-		WriteScopePrefixes: writeScopePrefixes,
+		UserInput:            prompt,
+		AgentID:              agentID,
+		Workspace:            workspaceRel,
+		History:              history,
+		AutoRoute:            false,
+		AutoReflect:          false,
+		DisableDelegation:    true,
+		DisableTools:         disableTools,
+		WriteScopePrefixes:   writeScopePrefixes,
+		BlockedWritePrefixes: blockedWritePrefixes,
 	})
 	if err != nil {
 		return "", err
@@ -1078,7 +1133,7 @@ func (c *Controller) runClarification(
 	feedback string,
 ) (string, error) {
 	prompt := buildClarificationPrompt(initialPrompt, previousSummary, feedback)
-	final, err := c.runAgent(ctx, nil, workspaceRel, agents.AgentOrchestrator, prompt, nil, nil, true)
+	final, err := c.runAgent(ctx, nil, workspaceRel, agents.AgentOrchestrator, prompt, nil, nil, nil, true)
 	if err == nil {
 		return final, nil
 	}

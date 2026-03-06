@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -53,6 +54,12 @@ func normalizeToolCallArgs(raw json.RawMessage) (json.RawMessage, error) {
 			rebuiltFallback, err2 := json.Marshal(obj)
 			if err2 == nil {
 				return json.RawMessage(rebuiltFallback), nil
+			}
+		}
+		if inferredPath := inferStandalonePathPayload(payload); inferredPath != "" {
+			rebuilt, err2 := json.Marshal(map[string]any{"path": inferredPath})
+			if err2 == nil {
+				return json.RawMessage(rebuilt), nil
 			}
 		}
 		return nil, fmt.Errorf(`tool_call args field "json" must contain a JSON object: %w`, err)
@@ -271,7 +278,7 @@ func canonicalizeReadFileArgs(raw json.RawMessage, promptHint string) (json.RawM
 		}
 	}
 	if path != "" {
-		obj["path"] = path
+		obj["path"] = normalizeAutopilotSpecPath(path)
 	}
 
 	delete(obj, "file_path")
@@ -307,7 +314,7 @@ func canonicalizeWriteFileArgs(raw json.RawMessage, promptHint string) (json.Raw
 	createDirs, createDirsFound := firstBoolValue(obj, "create_dirs", "mkdir", "make_dirs")
 
 	if path != "" {
-		obj["path"] = path
+		obj["path"] = normalizeAutopilotSpecPath(path)
 	}
 	if contentFound {
 		obj["content"] = content
@@ -380,7 +387,7 @@ func canonicalizeApplyPatchArgs(raw json.RawMessage) (json.RawMessage, error) {
 		obj["dry_run"] = dryRun
 	}
 	if path != "" {
-		obj["path"] = path
+		obj["path"] = normalizeAutopilotSpecPath(path)
 	}
 	if contentFound {
 		obj["content"] = content
@@ -457,6 +464,36 @@ func normalizeCandidatePath(path string) string {
 	path = strings.Trim(path, ",.;:)")
 	if path == "" || strings.Contains(path, `\`) {
 		return ""
+	}
+	return path
+}
+
+func inferStandalonePathPayload(payload string) string {
+	candidate := strings.TrimSpace(payload)
+	if candidate == "" {
+		return ""
+	}
+	if strings.ContainsAny(candidate, "\n\r\t{}[]:") {
+		return ""
+	}
+	if strings.Contains(candidate, " ") {
+		return ""
+	}
+	if !(strings.Contains(candidate, "/") || strings.Contains(candidate, ".")) {
+		return ""
+	}
+	return normalizeCandidatePath(candidate)
+}
+
+func normalizeAutopilotSpecPath(path string) string {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return path
+	}
+	p := filepath.ToSlash(path)
+	p = strings.TrimPrefix(p, "./")
+	if p == "autopilot" || strings.HasPrefix(p, "autopilot/") {
+		return "." + p
 	}
 	return path
 }
