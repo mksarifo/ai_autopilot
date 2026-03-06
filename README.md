@@ -3,6 +3,7 @@
 [![Go Version](https://img.shields.io/badge/Go-1.24+-00ADD8?logo=go)](https://go.dev/)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](#license)
 [![Tests](https://img.shields.io/badge/tests-go%20test%20./...-2ea44f)](#development)
+![Docs Badge](https://img.shields.io/badge/docs-lightblue?logo=files&link=https%3A%2F%2Fmksarifo.github.io%2Fai_autopilot%2F)
 
 Repo-focused multi-agent CLI/TUI for production coding workflows.
 
@@ -213,18 +214,8 @@ Reference:
 
 Complete documentation:
 
-- [`docs/`](docs/)
+- [`docs/`](https://mksarifo.github.io/ai_autopilot/)
 
-Local preview:
-
-```bash
-cd docs
-python3 -m http.server 8080
-```
-
-Open:
-
-- [http://localhost:8080](http://localhost:8080)
 
 ## Development
 
@@ -242,5 +233,24 @@ go test ./...
 
 ## License
 
-MIT (recommended for open source). Add a `LICENSE` file if not present.
+MIT License
 
+Copyright (c) 2026 Autopilot Contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
