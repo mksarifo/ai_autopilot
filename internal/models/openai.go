@@ -170,14 +170,11 @@ func (c *OpenAIClient) streamChatCompletions(ctx context.Context, req Request) (
 		scanner := bufio.NewScanner(resp.Body)
 		scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
 		for scanner.Scan() {
-			line := bytes.TrimSpace(scanner.Bytes())
-			if len(line) == 0 {
+			line, skip, done := normalizeSSELine(scanner.Bytes(), false)
+			if skip {
 				continue
 			}
-			if bytes.HasPrefix(line, []byte("data:")) {
-				line = bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
-			}
-			if bytes.Equal(line, []byte("[DONE]")) {
+			if done {
 				events <- StreamEvent{Kind: StreamEventKindDone}
 				return
 			}
@@ -186,11 +183,7 @@ func (c *OpenAIClient) streamChatCompletions(ctx context.Context, req Request) (
 			if err := json.Unmarshal(line, &chunk); err != nil {
 				continue
 			}
-			for _, ch := range chunk.Choices {
-				if ch.Delta.Content != "" {
-					events <- StreamEvent{Kind: StreamEventKindContent, Content: ch.Delta.Content}
-				}
-			}
+			emitChatChunk(events, chunk)
 		}
 	}()
 
@@ -204,10 +197,11 @@ func (c *OpenAIClient) streamResponses(ctx context.Context, req Request) (<-chan
 		if content == "" {
 			continue
 		}
+		partType := responsesInputPartTypeForRole(m.Role)
 		input = append(input, openAIResponsesInputItem{
 			Role: string(m.Role),
 			Content: []openAIResponsesInputPart{
-				{Type: "input_text", Text: content},
+				{Type: partType, Text: content},
 			},
 		})
 	}
@@ -255,33 +249,18 @@ func (c *OpenAIClient) streamResponses(ctx context.Context, req Request) (<-chan
 		scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 		doneSent := false
 		for scanner.Scan() {
-			line := bytes.TrimSpace(scanner.Bytes())
-			if len(line) == 0 {
+			line, skip, done := normalizeSSELine(scanner.Bytes(), true)
+			if skip {
 				continue
 			}
-			if bytes.HasPrefix(line, []byte("event:")) {
-				// Event name is optional for our parser.
-				continue
-			}
-			if bytes.HasPrefix(line, []byte("data:")) {
-				line = bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
-			}
-			if len(line) == 0 {
-				continue
-			}
-			if bytes.Equal(line, []byte("[DONE]")) {
+			if done {
 				events <- StreamEvent{Kind: StreamEventKindDone}
 				doneSent = true
 				return
 			}
 
 			deltas, completed := parseResponsesEvent(line)
-			for _, delta := range deltas {
-				if strings.TrimSpace(delta) == "" {
-					continue
-				}
-				events <- StreamEvent{Kind: StreamEventKindContent, Content: delta}
-			}
+			emitResponseDeltas(events, deltas)
 			if completed {
 				events <- StreamEvent{Kind: StreamEventKindDone}
 				doneSent = true
@@ -295,6 +274,54 @@ func (c *OpenAIClient) streamResponses(ctx context.Context, req Request) (<-chan
 	}()
 
 	return events, nil
+}
+
+func normalizeSSELine(raw []byte, ignoreEvent bool) ([]byte, bool, bool) {
+	line := bytes.TrimSpace(raw)
+	if len(line) == 0 {
+		return nil, true, false
+	}
+	if ignoreEvent && bytes.HasPrefix(line, []byte("event:")) {
+		// Event name is optional for our parser.
+		return nil, true, false
+	}
+	if bytes.HasPrefix(line, []byte("data:")) {
+		line = bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
+	}
+	if len(line) == 0 {
+		return nil, true, false
+	}
+	if bytes.Equal(line, []byte("[DONE]")) {
+		return nil, false, true
+	}
+	return line, false, false
+}
+
+func emitChatChunk(events chan<- StreamEvent, chunk openAIStreamChunk) {
+	for _, ch := range chunk.Choices {
+		if ch.Delta.Content == "" {
+			continue
+		}
+		events <- StreamEvent{Kind: StreamEventKindContent, Content: ch.Delta.Content}
+	}
+}
+
+func emitResponseDeltas(events chan<- StreamEvent, deltas []string) {
+	for _, delta := range deltas {
+		if strings.TrimSpace(delta) == "" {
+			continue
+		}
+		events <- StreamEvent{Kind: StreamEventKindContent, Content: delta}
+	}
+}
+
+func responsesInputPartTypeForRole(role Role) string {
+	switch role {
+	case RoleAssistant:
+		return "output_text"
+	default:
+		return "input_text"
+	}
 }
 
 func (c *OpenAIClient) postJSON(ctx context.Context, path string, body []byte) (*http.Response, error) {
@@ -331,51 +358,86 @@ func isOpenAIResponsesOnlyModelError(err error) bool {
 }
 
 func parseResponsesEvent(line []byte) ([]string, bool) {
+	obj, ok := decodeJSONMap(line)
+	if !ok {
+		return nil, false
+	}
+
+	if isResponsesTerminalEvent(obj) {
+		return nil, true
+	}
+
+	if text, ok := firstResponsesText(obj); ok {
+		return []string{text}, false
+	}
+	return extractResponsesOutputTexts(obj), false
+}
+
+func decodeJSONMap(line []byte) (map[string]any, bool) {
 	var obj map[string]any
 	if err := json.Unmarshal(line, &obj); err != nil {
 		return nil, false
 	}
+	return obj, true
+}
 
+func isResponsesTerminalEvent(obj map[string]any) bool {
 	eventType, _ := obj["type"].(string)
 	eventType = strings.ToLower(strings.TrimSpace(eventType))
-	if strings.Contains(eventType, "response.completed") || strings.Contains(eventType, "response.failed") {
-		return nil, true
-	}
+	return strings.Contains(eventType, "response.completed") || strings.Contains(eventType, "response.failed")
+}
 
-	texts := make([]string, 0, 3)
-	if delta, ok := obj["delta"].(string); ok && strings.TrimSpace(delta) != "" {
-		texts = append(texts, delta)
-		return texts, false
+func firstResponsesText(obj map[string]any) (string, bool) {
+	if text := nonBlankString(obj["delta"]); text != "" {
+		return text, true
 	}
-	if outputText, ok := obj["output_text"].(string); ok && strings.TrimSpace(outputText) != "" {
-		texts = append(texts, outputText)
-		return texts, false
+	if text := nonBlankString(obj["output_text"]); text != "" {
+		return text, true
 	}
+	return "", false
+}
 
-	// Fallback extraction for nested output blocks.
+func extractResponsesOutputTexts(obj map[string]any) []string {
 	output, _ := obj["output"].([]any)
+	texts := make([]string, 0, 3)
 	for _, itemRaw := range output {
-		item, ok := itemRaw.(map[string]any)
-		if !ok {
-			continue
-		}
-		content, _ := item["content"].([]any)
-		for _, partRaw := range content {
-			part, ok := partRaw.(map[string]any)
-			if !ok {
-				continue
-			}
-			if text, ok := part["text"].(string); ok && strings.TrimSpace(text) != "" {
-				texts = append(texts, text)
-				continue
-			}
-			if text, ok := part["delta"].(string); ok && strings.TrimSpace(text) != "" {
-				texts = append(texts, text)
-				continue
-			}
+		texts = append(texts, extractResponsesItemTexts(itemRaw)...)
+	}
+	return texts
+}
+
+func extractResponsesItemTexts(itemRaw any) []string {
+	item, ok := itemRaw.(map[string]any)
+	if !ok {
+		return nil
+	}
+	content, _ := item["content"].([]any)
+	texts := make([]string, 0, len(content))
+	for _, partRaw := range content {
+		if text := extractResponsesPartText(partRaw); text != "" {
+			texts = append(texts, text)
 		}
 	}
-	return texts, false
+	return texts
+}
+
+func extractResponsesPartText(partRaw any) string {
+	part, ok := partRaw.(map[string]any)
+	if !ok {
+		return ""
+	}
+	if text := nonBlankString(part["text"]); text != "" {
+		return text
+	}
+	return nonBlankString(part["delta"])
+}
+
+func nonBlankString(raw any) string {
+	value, _ := raw.(string)
+	if strings.TrimSpace(value) == "" {
+		return ""
+	}
+	return value
 }
 
 func firstNonEmpty(values ...string) string {

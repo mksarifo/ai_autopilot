@@ -223,6 +223,92 @@ func TestOpenAIStream_FallsBackToResponsesForResponsesOnlyModels(t *testing.T) {
 	}
 }
 
+func TestOpenAIResponsesFallback_UsesOutputTextForAssistantHistory(t *testing.T) {
+	var responsesPayload []byte
+	httpClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.Path {
+			case "/v1/chat/completions":
+				return &http.Response{
+					StatusCode: http.StatusNotFound,
+					Header:     make(http.Header),
+					Body: io.NopCloser(strings.NewReader(`{
+  "error": {
+    "message": "This model is only supported in v1/responses and not in v1/chat/completions.",
+    "type": "invalid_request_error"
+  }
+}`)),
+				}, nil
+			case "/v1/responses":
+				b, _ := io.ReadAll(req.Body)
+				responsesPayload = append([]byte(nil), b...)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader("data: {\"type\":\"response.completed\"}\n\n")),
+				}, nil
+			default:
+				t.Fatalf("unexpected path: %s", req.URL.Path)
+				return nil, nil
+			}
+		}),
+	}
+
+	client, err := NewOpenAIClient("sk-test", "https://api.openai.com/v1", "gpt-5-mini", httpClient)
+	if err != nil {
+		t.Fatalf("NewOpenAIClient: %v", err)
+	}
+	stream, err := client.Stream(context.Background(), Request{
+		Messages: []Message{
+			{Role: RoleSystem, Content: "You are a coding assistant."},
+			{Role: RoleUser, Content: "Build a todo app."},
+			{Role: RoleAssistant, Content: "Sure, what stack should we use?"},
+			{Role: RoleUser, Content: "Use Svelte."},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	for range stream {
+	}
+
+	var payload map[string]any
+	if err := json.Unmarshal(responsesPayload, &payload); err != nil {
+		t.Fatalf("unmarshal responses payload: %v", err)
+	}
+	input, ok := payload["input"].([]any)
+	if !ok || len(input) != 4 {
+		t.Fatalf("expected 4 input items in responses payload: %s", string(responsesPayload))
+	}
+
+	assertPartType := func(idx int, wantRole, wantType string) {
+		t.Helper()
+		item, ok := input[idx].(map[string]any)
+		if !ok {
+			t.Fatalf("input[%d] must be an object", idx)
+		}
+		if gotRole, _ := item["role"].(string); gotRole != wantRole {
+			t.Fatalf("input[%d] unexpected role: got=%q want=%q", idx, gotRole, wantRole)
+		}
+		content, ok := item["content"].([]any)
+		if !ok || len(content) == 0 {
+			t.Fatalf("input[%d].content must be a non-empty array", idx)
+		}
+		part, ok := content[0].(map[string]any)
+		if !ok {
+			t.Fatalf("input[%d].content[0] must be an object", idx)
+		}
+		if gotType, _ := part["type"].(string); gotType != wantType {
+			t.Fatalf("input[%d].content[0].type unexpected: got=%q want=%q payload=%s", idx, gotType, wantType, string(responsesPayload))
+		}
+	}
+
+	assertPartType(0, "system", "input_text")
+	assertPartType(1, "user", "input_text")
+	assertPartType(2, "assistant", "output_text")
+	assertPartType(3, "user", "input_text")
+}
+
 func TestIsOpenAIResponsesOnlyModelError(t *testing.T) {
 	err := isOpenAIResponsesOnlyModelError(
 		assertErr("openai returned 404: {\"error\":{\"message\":\"This model is only supported in v1/responses and not in v1/chat/completions.\"}}"),
