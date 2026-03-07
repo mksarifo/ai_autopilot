@@ -102,25 +102,28 @@ type model struct {
 	width              int
 	height             int
 
-	running       bool
-	spinnerFrame  int
-	activeAgent   string
-	rawStream     string
-	streamMsgIdx  int
-	lastFinal     string
-	pendingUser   string
-	focusPanel    int
-	chatScroll    int
-	toolsScroll   int
-	diffScroll    int
-	lastToolRaw   string
-	lastToolCount int
-	submitted     int
-	modelProvider string
-	modelName     string
-	modelStep     int
-	outputTokens  int
-	totalTokens   int
+	running         bool
+	spinnerFrame    int
+	runStartedAt    time.Time
+	loaderHint      string
+	activeAgent     string
+	currentRunAgent string
+	rawStream       string
+	streamMsgIdx    int
+	lastFinal       string
+	pendingUser     string
+	focusPanel      int
+	chatScroll      int
+	toolsScroll     int
+	diffScroll      int
+	lastToolRaw     string
+	lastToolCount   int
+	submitted       int
+	modelProvider   string
+	modelName       string
+	modelStep       int
+	outputTokens    int
+	totalTokens     int
 
 	workspaceRel         string
 	startupHealth        []string
@@ -150,7 +153,7 @@ type model struct {
 	lastSpecGateNotice string
 }
 
-var spinnerFrames = []string{"|", "/", "-", "\\"}
+var spinnerFrames = []string{".  ", ".. ", "...", " ..", "  ."}
 
 const spinnerTick = 120 * time.Millisecond
 const maxHistoryMessages = 64
@@ -540,10 +543,19 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case runtimeEventMsg:
 		ev := msg.event
+		if agentID := strings.TrimSpace(ev.AgentID); agentID != "" {
+			m.currentRunAgent = fallbackAgent(agentID, m.opts.DefaultAgentID)
+		}
 
 		switch ev.Type {
 		case runtime.EventTypeToken:
 			m.running = true
+			if m.runStartedAt.IsZero() {
+				m.runStartedAt = time.Now()
+			}
+			if strings.TrimSpace(m.loaderHint) == "" {
+				m.loaderHint = "generating response"
+			}
 			m.rawStream += ev.Token
 			m.outputTokens = estimateTokenCount(m.rawStream)
 			idx := m.ensureStreamMessage()
@@ -555,6 +567,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.modelName = strings.TrimSpace(ev.ModelName)
 			m.modelStep = ev.Step
 			if m.modelProvider != "" && m.modelName != "" {
+				m.loaderHint = fmt.Sprintf("model %s/%s step %d", m.modelProvider, m.modelName, m.modelStep)
+			}
+			if m.modelProvider != "" && m.modelName != "" {
 				m.appendTool(fmt.Sprintf("model: %s/%s (step %d)", m.modelProvider, m.modelName, m.modelStep))
 			}
 
@@ -563,12 +578,19 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			switch strings.ToLower(strings.TrimSpace(ev.SessionAction)) {
 			case "start":
 				m.activeSessionsByAgent[agentID]++
+				m.currentRunAgent = agentID
+				if m.running && strings.TrimSpace(m.loaderHint) == "" {
+					m.loaderHint = "starting " + agentID
+				}
 			case "done", "error":
 				if n := m.activeSessionsByAgent[agentID]; n > 1 {
 					m.activeSessionsByAgent[agentID] = n - 1
 				} else {
 					delete(m.activeSessionsByAgent, agentID)
 				}
+			}
+			if next := preferredActiveAgent(m.activeSessionsByAgent); next != "" {
+				m.currentRunAgent = next
 			}
 			if active := formatActiveAgents(m.activeSessionsByAgent); active != "" {
 				m.appendTool("parallel active: " + active)
@@ -597,9 +619,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 
 		case runtime.EventTypeTool:
+			toolName := strings.TrimSpace(ev.ToolName)
+			if toolName != "" {
+				m.loaderHint = "running tool " + toolName
+			}
 			m.appendTool(fmt.Sprintf("[%s] running %s", fallbackAgent(ev.AgentID, m.opts.DefaultAgentID), ev.ToolName))
 
 		case runtime.EventTypePatchPreview:
+			m.loaderHint = "awaiting patch confirmation"
 			m.focusPanel = panelDiff
 			m.diffScroll = 0
 			m.diffLines = formatPatchPreviewLines(ev.PatchPreview)
@@ -631,6 +658,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 
 		case runtime.EventTypeToolConfirm:
+			m.loaderHint = "awaiting tool confirmation"
 			m.pendingConfirmID = ev.ConfirmID
 			m.pendingConfirmTool = strings.TrimSpace(ev.ToolName)
 			if m.pendingConfirmTool == "" {
@@ -645,6 +673,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.appendTool("switch: " + ev.Message)
 
 		case runtime.EventTypeStatus:
+			statusHint := strings.TrimSpace(ev.Message)
+			if statusHint != "" && !strings.HasPrefix(statusHint, "[spec ") {
+				m.loaderHint = statusHint
+			}
 			m.maybeMarkToolErrorFromStatus(fallbackAgent(ev.AgentID, m.opts.DefaultAgentID), ev.Message)
 			m.appendTool("status: " + ev.Message)
 			if strings.HasPrefix(strings.TrimSpace(ev.Message), "[spec ") {
@@ -654,6 +686,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		case runtime.EventTypeError:
 			m.running = false
+			m.runStartedAt = time.Time{}
+			m.loaderHint = ""
+			m.currentRunAgent = ""
 			m.totalTokens += m.outputTokens
 			m.outputTokens = 0
 			if m.pendingUser != "" {
@@ -696,6 +731,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if finalContent != "" {
 				m.pushHistory(models.Message{Role: models.RoleAssistant, Content: finalContent})
 			}
+			m.runStartedAt = time.Time{}
+			m.loaderHint = ""
+			m.currentRunAgent = ""
 			m.pendingUser = ""
 			m.syncSpecGateNotice()
 			if ev.Content != "" && ev.Content != m.lastFinal {
@@ -720,6 +758,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case sessionDoneMsg:
 		m.running = false
+		m.runStartedAt = time.Time{}
+		m.loaderHint = ""
+		m.currentRunAgent = ""
 		m.status = "Idle"
 		m.streamMsgIdx = -1
 		m.rawStream = ""
@@ -778,9 +819,7 @@ func (m model) View() string {
 				prefix = "AI>"
 			}
 		}
-		for _, line := range wrapParagraph(prefix+": "+msg.Content, w-8) {
-			chatLines = append(chatLines, line)
-		}
+		chatLines = append(chatLines, prefix+": "+msg.Content)
 		if i != len(m.messages)-1 {
 			chatLines = append(chatLines, "")
 		}
@@ -906,7 +945,7 @@ func (m model) stateLabel() string {
 
 func (m model) statusLine() string {
 	if m.running {
-		return "Working on current request..."
+		return "Working: " + m.loaderSummary()
 	}
 	if m.pendingConfirmID != "" {
 		toolName := strings.TrimSpace(m.pendingConfirmTool)
@@ -955,8 +994,8 @@ func (m model) renderTopBar(width int) string {
 	loader := spinnerFrames[m.spinnerFrame%len(spinnerFrames)]
 	parts := []string{
 		headerStyle.Render("AUTOPILOT"),
-		renderStateBadge(m.stateLabel(), m.running, loader),
-		badgeInfoStyle.Render("agent " + fallbackAgent(m.activeAgent, m.opts.DefaultAgentID)),
+		renderStateBadge(m.stateLabel(), m.running, loader, m.loaderSummary()),
+		badgeInfoStyle.Render("agent " + m.headerAgentLabel()),
 		badgeNeutralStyle.Render("workspace " + m.workspaceRel),
 	}
 	if m.modelProvider != "" && m.modelName != "" {
@@ -1004,17 +1043,61 @@ func (m model) renderTopBar(width int) string {
 	return joinStyledParts(width, " ", parts)
 }
 
-func renderStateBadge(state string, running bool, loader string) string {
+func (m model) headerAgentLabel() string {
+	if m.running {
+		if runAgent := strings.TrimSpace(m.currentRunAgent); runAgent != "" {
+			return runAgent
+		}
+		if active := preferredActiveAgent(m.activeSessionsByAgent); active != "" {
+			return active
+		}
+	}
+	return fallbackAgent(strings.TrimSpace(m.activeAgent), m.opts.DefaultAgentID)
+}
+
+func renderStateBadge(state string, running bool, loader string, detail string) string {
 	if running {
 		if strings.TrimSpace(loader) == "" {
 			loader = spinnerFrames[0]
 		}
-		return badgeRunStyle.Render(fmt.Sprintf("state %s running", loader))
+		detail = strings.TrimSpace(detail)
+		if detail == "" {
+			detail = "running"
+		}
+		return badgeRunStyle.Render(fmt.Sprintf("state %s %s", loader, detail))
 	}
 	if strings.Contains(state, "confirm") {
 		return badgeWarnStyle.Render("state " + state)
 	}
 	return badgeNeutralStyle.Render("state " + state)
+}
+
+func (m model) loaderSummary() string {
+	parts := make([]string, 0, 2)
+	if hint := strings.TrimSpace(m.loaderHint); hint != "" {
+		parts = append(parts, hint)
+	}
+	if elapsed := formatLoaderElapsed(m.runStartedAt); elapsed != "" {
+		parts = append(parts, elapsed)
+	}
+	if len(parts) == 0 {
+		return "running"
+	}
+	return strings.Join(parts, " | ")
+}
+
+func formatLoaderElapsed(start time.Time) string {
+	if start.IsZero() {
+		return ""
+	}
+	secs := int(time.Since(start).Seconds())
+	if secs < 0 {
+		secs = 0
+	}
+	if secs < 60 {
+		return fmt.Sprintf("%ds", secs)
+	}
+	return fmt.Sprintf("%d:%02d", secs/60, secs%60)
 }
 
 func joinStyledParts(maxWidth int, sep string, parts []string) string {
@@ -1067,12 +1150,38 @@ func formatActiveAgents(active map[string]int) string {
 	return strings.Join(parts, ",")
 }
 
+func preferredActiveAgent(active map[string]int) string {
+	bestID := ""
+	bestCount := -1
+	for id, count := range active {
+		id = strings.TrimSpace(id)
+		if id == "" || count <= 0 {
+			continue
+		}
+		if count > bestCount || (count == bestCount && (bestID == "" || id < bestID)) {
+			bestID = id
+			bestCount = count
+		}
+	}
+	return bestID
+}
+
 func enforceMaxWidth(rendered string, maxWidth int) string {
 	if maxWidth <= 0 || rendered == "" {
 		return rendered
 	}
-	limiter := lipgloss.NewStyle().MaxWidth(maxWidth)
 	lines := strings.Split(rendered, "\n")
+	needsClamp := false
+	for i := range lines {
+		if lipgloss.Width(lines[i]) > maxWidth {
+			needsClamp = true
+			break
+		}
+	}
+	if !needsClamp {
+		return rendered
+	}
+	limiter := lipgloss.NewStyle().MaxWidth(maxWidth)
 	for i := range lines {
 		lines[i] = limiter.Render(lines[i])
 	}
@@ -1110,7 +1219,7 @@ func renderSection(title string, lines []string, height, width, scroll int, focu
 	contentWidth := clamp(width-8, 20, 240)
 	scaled := make([]string, 0, len(lines)*2)
 	for _, line := range lines {
-		scaled = append(scaled, wrapParagraph(line, contentWidth)...)
+		scaled = appendWrappedParagraph(scaled, line, contentWidth)
 	}
 	if len(scaled) == 0 {
 		scaled = []string{""}
@@ -1150,7 +1259,7 @@ func renderDiffSection(title string, lines []string, height, width, scroll int, 
 	contentWidth := clamp(width-8, 20, 240)
 	scaled := make([]string, 0, len(lines)*2)
 	for _, line := range lines {
-		scaled = append(scaled, wrapParagraph(line, contentWidth)...)
+		scaled = appendWrappedParagraph(scaled, line, contentWidth)
 	}
 	if len(scaled) == 0 {
 		scaled = []string{""}
@@ -1965,6 +2074,9 @@ func (m *model) startSession(query string) tea.Cmd {
 	m.outputTokens = 0
 	m.pendingUser = query
 	m.running = true
+	m.runStartedAt = time.Now()
+	m.loaderHint = "starting " + agentID
+	m.currentRunAgent = agentID
 	m.status = "Running"
 	m.activeSessionsByAgent = map[string]int{agentID: 1}
 	m.chatScroll = 0
@@ -2000,6 +2112,9 @@ func (m *model) startSession(query string) tea.Cmd {
 	})
 	if err != nil {
 		m.running = false
+		m.runStartedAt = time.Time{}
+		m.loaderHint = ""
+		m.currentRunAgent = ""
 		m.pendingUser = ""
 		errMsg := presentableError(err)
 		m.messages = append(m.messages, chatMessage{Role: "system", Content: "Error: " + errMsg})
@@ -2027,6 +2142,9 @@ func (m *model) startSpecOperation(label string, userPrompt string, fn func(cont
 		m.messages = append(m.messages, chatMessage{Role: "user", Content: userPrompt})
 	}
 	m.running = true
+	m.runStartedAt = time.Now()
+	m.loaderHint = strings.ToLower(strings.TrimSpace(label))
+	m.currentRunAgent = ""
 	m.status = "Running"
 	m.activeSessionsByAgent = make(map[string]int)
 	m.input.SetValue("")
@@ -2041,6 +2159,9 @@ func (m *model) startSpecOperation(label string, userPrompt string, fn func(cont
 	events, err := fn(ctx)
 	if err != nil {
 		m.running = false
+		m.runStartedAt = time.Time{}
+		m.loaderHint = ""
+		m.currentRunAgent = ""
 		m.pendingUser = ""
 		m.cancel = nil
 		m.messages = append(m.messages, chatMessage{Role: "system", Content: "Error: " + err.Error()})
@@ -2720,25 +2841,31 @@ func extractJSONContentField(raw, field string) (value string, complete bool, fo
 	return b.String(), false, true
 }
 
-func wrapParagraph(s string, width int) []string {
+func appendWrappedParagraph(dst []string, s string, width int) []string {
 	if width <= 4 {
-		return []string{s}
+		return append(dst, s)
+	}
+	if !strings.ContainsAny(s, "\r\n") && len(s) <= width {
+		return append(dst, s)
 	}
 	parts := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
-	out := make([]string, 0, len(parts))
 	for _, part := range parts {
 		part = strings.TrimRight(part, "\r")
 		if part == "" {
-			out = append(out, "")
+			dst = append(dst, "")
 			continue
 		}
 		for len(part) > width {
-			out = append(out, part[:width])
+			dst = append(dst, part[:width])
 			part = part[width:]
 		}
-		out = append(out, part)
+		dst = append(dst, part)
 	}
-	return out
+	return dst
+}
+
+func wrapParagraph(s string, width int) []string {
+	return appendWrappedParagraph(nil, s, width)
 }
 
 func truncate(s string, width int) string {
