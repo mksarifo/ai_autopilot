@@ -1,15 +1,11 @@
 package tools
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"os/exec"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -36,9 +32,14 @@ type RunCmdTool struct {
 	maxDuration   time.Duration
 	allowlist     [][]string
 	maxOutputLine int
+	executor      CommandExecutor
 }
 
 func NewRunCmdTool(maxDuration time.Duration, allowlist [][]string, maxOutputLine int) *RunCmdTool {
+	return NewRunCmdToolWithExecutor(maxDuration, allowlist, maxOutputLine, NewHostCommandExecutor())
+}
+
+func NewRunCmdToolWithExecutor(maxDuration time.Duration, allowlist [][]string, maxOutputLine int, executor CommandExecutor) *RunCmdTool {
 	if maxDuration <= 0 {
 		maxDuration = 15 * time.Second
 	}
@@ -54,7 +55,15 @@ func NewRunCmdTool(maxDuration time.Duration, allowlist [][]string, maxOutputLin
 		copy(p, prefix)
 		copied = append(copied, p)
 	}
-	return &RunCmdTool{maxDuration: maxDuration, allowlist: copied, maxOutputLine: maxOutputLine}
+	if executor == nil {
+		executor = NewHostCommandExecutor()
+	}
+	return &RunCmdTool{
+		maxDuration:   maxDuration,
+		allowlist:     copied,
+		maxOutputLine: maxOutputLine,
+		executor:      executor,
+	}
 }
 
 func (t *RunCmdTool) Name() string {
@@ -92,79 +101,17 @@ func (t *RunCmdTool) Call(ctx context.Context, repoRoot string, rawArgs json.Raw
 		workDir = resolved
 	}
 
-	cmd := exec.CommandContext(runCtx, args.Command[0], args.Command[1:]...)
-	cmd.Dir = workDir
-
-	stdout, err := cmd.StdoutPipe()
+	result, err := t.executor.Execute(runCtx, CommandExecution{
+		Command:        args.Command,
+		WorkDir:        workDir,
+		MaxOutputLines: t.maxOutputLine,
+	})
 	if err != nil {
-		return nil, fmt.Errorf("stdout pipe: %w", err)
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return nil, fmt.Errorf("stderr pipe: %w", err)
-	}
-
-	result := RunCmdResult{
-		Command:     append([]string(nil), args.Command...),
-		StdoutLines: make([]string, 0, 16),
-		StderrLines: make([]string, 0, 16),
-	}
-
-	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("start command: %w", err)
-	}
-
-	started := time.Now()
-
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	consume := func(r io.Reader, isStdout bool) {
-		defer wg.Done()
-		sc := bufio.NewScanner(r)
-		sc.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
-		for sc.Scan() {
-			mu.Lock()
-			if isStdout {
-				if len(result.StdoutLines) < t.maxOutputLine {
-					result.StdoutLines = append(result.StdoutLines, sc.Text())
-				} else {
-					result.StdoutTruncated = true
-				}
-			} else {
-				if len(result.StderrLines) < t.maxOutputLine {
-					result.StderrLines = append(result.StderrLines, sc.Text())
-				} else {
-					result.StderrTruncated = true
-				}
-			}
-			mu.Unlock()
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			return result, fmt.Errorf("command timed out after %s", runTimeout)
 		}
+		return result, err
 	}
-
-	wg.Add(2)
-	go consume(stdout, true)
-	go consume(stderr, false)
-
-	waitErr := cmd.Wait()
-	wg.Wait()
-	result.DurationMS = time.Since(started).Milliseconds()
-
-	if waitErr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(waitErr, &exitErr) {
-			result.ExitCode = exitErr.ExitCode()
-			if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-				return result, fmt.Errorf("command timed out after %s", runTimeout)
-			}
-			return result, nil
-		}
-		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-			return nil, fmt.Errorf("command timed out after %s", runTimeout)
-		}
-		return nil, fmt.Errorf("run command: %w", waitErr)
-	}
-
-	result.ExitCode = 0
 	return result, nil
 }
 

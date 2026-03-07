@@ -340,6 +340,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.appendTool(fmt.Sprintf("[%s:%s] approved", toolName, m.pendingConfirmID))
 				m.pendingConfirmID = ""
 				m.pendingConfirmTool = ""
+				m.input.SetValue("")
 				m.input.Placeholder = "Ask the agent..."
 				m.status = "Confirmation approved"
 				return m, nil
@@ -353,6 +354,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.appendTool(fmt.Sprintf("[%s:%s] rejected", toolName, m.pendingConfirmID))
 				m.pendingConfirmID = ""
 				m.pendingConfirmTool = ""
+				m.input.SetValue("")
 				m.input.Placeholder = "Ask the agent..."
 				m.status = "Confirmation rejected"
 				return m, nil
@@ -360,7 +362,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.pendingConfirmID == "" && (keyStr == "y" || keyStr == "n") && m.specCtl != nil {
 			m.refreshSpecState()
-			if m.specState.AwaitingApproval || m.specState.AwaitingStartConfirmation {
+			if m.specInteractiveGatesEnabled() && (m.specState.AwaitingApproval || m.specState.AwaitingStartConfirmation) {
 				if m.running {
 					return m, nil
 				}
@@ -451,6 +453,72 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if query == "" {
 				return m, nil
 			}
+			if m.pendingConfirmID != "" {
+				confirm := strings.ToLower(strings.TrimSpace(query))
+				toolName := m.pendingConfirmTool
+				if toolName == "" {
+					toolName = "change"
+				}
+				if confirm == "y" || confirm == "yes" {
+					if toolName == "apply_patch" {
+						m.patchDecisions <- runtime.PatchDecision{ID: m.pendingConfirmID, Approve: true}
+					} else {
+						m.toolApprovals <- runtime.ToolApproval{ID: m.pendingConfirmID, Tool: toolName, Approve: true}
+					}
+					m.appendTool(fmt.Sprintf("[%s:%s] approved (typed)", toolName, m.pendingConfirmID))
+					m.pendingConfirmID = ""
+					m.pendingConfirmTool = ""
+					m.input.SetValue("")
+					m.input.Placeholder = "Ask the agent..."
+					m.status = "Confirmation approved"
+					return m, nil
+				}
+				if confirm == "n" || confirm == "no" {
+					if toolName == "apply_patch" {
+						m.patchDecisions <- runtime.PatchDecision{ID: m.pendingConfirmID, Approve: false}
+					} else {
+						m.toolApprovals <- runtime.ToolApproval{ID: m.pendingConfirmID, Tool: toolName, Approve: false}
+					}
+					m.appendTool(fmt.Sprintf("[%s:%s] rejected (typed)", toolName, m.pendingConfirmID))
+					m.pendingConfirmID = ""
+					m.pendingConfirmTool = ""
+					m.input.SetValue("")
+					m.input.Placeholder = "Ask the agent..."
+					m.status = "Confirmation rejected"
+					return m, nil
+				}
+			}
+			if m.pendingConfirmID == "" && m.specCtl != nil {
+				confirm := strings.ToLower(strings.TrimSpace(query))
+				if confirm == "y" || confirm == "yes" || confirm == "n" || confirm == "no" {
+					m.refreshSpecState()
+					if m.specInteractiveGatesEnabled() && (m.specState.AwaitingApproval || m.specState.AwaitingStartConfirmation) {
+						if m.running {
+							return m, nil
+						}
+						if confirm == "y" || confirm == "yes" {
+							m.input.SetValue("")
+							return m, m.approveSpecGate()
+						}
+						if err := m.specCtl.Reject(m.workspaceRel); err != nil {
+							msg := "Error: " + err.Error()
+							m.messages = append(m.messages, chatMessage{Role: "system", Content: msg})
+							m.status = "Spec reject failed"
+							return m, nil
+						}
+						m.input.SetValue("")
+						m.refreshSpecState()
+						if m.specState.AwaitingStartConfirmation {
+							m.messages = append(m.messages, chatMessage{Role: "system", Content: "Spec execution remains paused. Use /spec resume or press Y to start."})
+							m.status = "Spec paused"
+						} else {
+							m.messages = append(m.messages, chatMessage{Role: "system", Content: "Spec review rejected. Provide feedback in your next prompt."})
+							m.status = "Spec awaiting feedback"
+						}
+						return m, nil
+					}
+				}
+			}
 			if strings.HasPrefix(query, "/") {
 				parsed := parseSlashCommand(query)
 				if parsed.IsCommand {
@@ -471,17 +539,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.refreshSpecState()
 			if m.specCtl != nil {
 				switch {
-				case m.specState.AwaitingClarificationQA:
-					if m.running {
-						m.status = "Running"
-						m.messages = append(m.messages, chatMessage{
-							Role:    "system",
-							Content: "A response is still running. Wait for completion before answering clarification questions.",
-						})
-						return m, nil
-					}
-					return m, m.startSpecFeedback(query)
-				case m.specState.AwaitingApproval:
+				case m.specInteractiveGatesEnabled() && m.specState.AwaitingApproval:
 					if m.running {
 						m.status = "Running"
 						m.messages = append(m.messages, chatMessage{
@@ -493,10 +551,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					// Allow direct typed feedback while approval is pending.
 					// This avoids forcing a separate "N" key press first.
 					return m, m.startSpecFeedback(query)
-				case m.specState.AwaitingStartConfirmation:
+				case m.specInteractiveGatesEnabled() && m.specState.AwaitingStartConfirmation:
 					m.syncSpecGateNotice()
 					return m, nil
-				case m.specState.AwaitingFeedback:
+				case m.specInteractiveGatesEnabled() && m.specState.AwaitingFeedback:
 					if m.running {
 						m.status = "Running"
 						m.messages = append(m.messages, chatMessage{
@@ -680,6 +738,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.maybeMarkToolErrorFromStatus(fallbackAgent(ev.AgentID, m.opts.DefaultAgentID), ev.Message)
 			m.appendTool("status: " + ev.Message)
 			if strings.HasPrefix(strings.TrimSpace(ev.Message), "[spec ") {
+				if strings.Contains(strings.ToLower(statusHint), "feedback applied to") {
+					short := compactSpecStatus(statusHint)
+					if short != "" {
+						m.status = short
+						m.loaderHint = short
+					}
+				}
 				m.messages = append(m.messages, chatMessage{Role: "system", Content: ev.Message})
 				m.syncSpecGateNotice()
 			}
@@ -929,9 +994,19 @@ func (m model) stateLabel() string {
 		return "awaiting_tool_confirm"
 	}
 	if m.specCtl != nil {
+		if m.specState.ExecutionMode == specflow.ExecutionModeAutonomous {
+			switch m.specState.AutonomyState {
+			case specflow.AutonomyStateRunning:
+				return "spec_running"
+			case specflow.AutonomyStateVerifying:
+				return "spec_verifying"
+			case specflow.AutonomyStateRepairing:
+				return "spec_repairing"
+			case specflow.AutonomyStateEscalationPending:
+				return "spec_escalation_pending"
+			}
+		}
 		switch {
-		case m.specState.AwaitingClarificationQA:
-			return "awaiting_clarification_answer"
 		case m.specState.AwaitingApproval:
 			return "awaiting_spec_review"
 		case m.specState.AwaitingStartConfirmation:
@@ -941,6 +1016,10 @@ func (m model) stateLabel() string {
 		}
 	}
 	return "idle"
+}
+
+func (m model) specInteractiveGatesEnabled() bool {
+	return m.specCtl != nil && m.specState.ExecutionMode != specflow.ExecutionModeAutonomous
 }
 
 func (m model) statusLine() string {
@@ -956,18 +1035,17 @@ func (m model) statusLine() string {
 	}
 	if m.specCtl != nil {
 		switch {
-		case m.specState.AwaitingClarificationQA:
-			idx := m.specState.ClarificationQuestionIdx + 1
-			total := len(m.specState.ClarificationQuestions)
-			if total <= 0 {
-				return "Clarification answer pending"
-			}
-			return fmt.Sprintf("Clarification question pending (%d/%d)", idx, total)
-		case m.specState.AwaitingApproval:
+		case m.specState.ExecutionMode == specflow.ExecutionModeAutonomous && m.specState.AutonomyState == specflow.AutonomyStateEscalationPending:
+			return "Spec escalation pending"
+		case m.specState.ExecutionMode == specflow.ExecutionModeAutonomous && m.specState.AutonomyState == specflow.AutonomyStateRepairing:
+			return "Spec repairing failed task"
+		case m.specState.ExecutionMode == specflow.ExecutionModeAutonomous && m.specState.AutonomyState == specflow.AutonomyStateVerifying:
+			return "Spec verifying batch"
+		case m.specInteractiveGatesEnabled() && m.specState.AwaitingApproval:
 			return reviewPendingStatusForPhase(m.specState.Phase)
-		case m.specState.AwaitingStartConfirmation:
+		case m.specInteractiveGatesEnabled() && m.specState.AwaitingStartConfirmation:
 			return "Spec ready to execute (press Y to start / N to pause)"
-		case m.specState.AwaitingFeedback:
+		case m.specInteractiveGatesEnabled() && m.specState.AwaitingFeedback:
 			return "Spec awaiting feedback (submit revision notes)"
 		}
 	}
@@ -1018,18 +1096,20 @@ func (m model) renderTopBar(width int) string {
 	}
 	if m.specCtl != nil {
 		switch {
-		case m.specState.AwaitingClarificationQA:
-			idx := clamp(m.specState.ClarificationQuestionIdx+1, 1, max(1, len(m.specState.ClarificationQuestions)))
-			total := max(1, len(m.specState.ClarificationQuestions))
-			parts = append(parts, badgeWarnStyle.Render(fmt.Sprintf("clarify q %d/%d", idx, total)))
-		case m.specState.AwaitingApproval:
-			parts = append(parts, badgeWarnStyle.Render(reviewBadgeForPhase(m.specState.Phase)))
-		case m.specState.AwaitingStartConfirmation:
-			parts = append(parts, badgeWarnStyle.Render("spec start y/n"))
-		case m.specState.AwaitingFeedback:
-			parts = append(parts, badgeInfoStyle.Render("spec feedback"))
 		case m.specState.Phase == specflow.PhaseExecuting:
 			parts = append(parts, badgeRunStyle.Render("spec executing"))
+		case !m.running && m.specState.ExecutionMode == specflow.ExecutionModeAutonomous && m.specState.AutonomyState == specflow.AutonomyStateEscalationPending:
+			parts = append(parts, badgeDangerStyle.Render("spec escalation"))
+		case !m.running && m.specState.ExecutionMode == specflow.ExecutionModeAutonomous && m.specState.AutonomyState == specflow.AutonomyStateVerifying:
+			parts = append(parts, badgeInfoStyle.Render("spec verifying"))
+		case !m.running && m.specState.ExecutionMode == specflow.ExecutionModeAutonomous && m.specState.AutonomyState == specflow.AutonomyStateRepairing:
+			parts = append(parts, badgeWarnStyle.Render("spec repairing"))
+		case !m.running && m.specInteractiveGatesEnabled() && m.specState.AwaitingApproval:
+			parts = append(parts, badgeWarnStyle.Render(reviewBadgeForPhase(m.specState.Phase)))
+		case !m.running && m.specInteractiveGatesEnabled() && m.specState.AwaitingStartConfirmation:
+			parts = append(parts, badgeWarnStyle.Render("spec start y/n"))
+		case !m.running && m.specInteractiveGatesEnabled() && m.specState.AwaitingFeedback:
+			parts = append(parts, badgeInfoStyle.Render("spec feedback"))
 		}
 	}
 	if active := formatActiveAgents(m.activeSessionsByAgent); active != "" {
@@ -2236,29 +2316,12 @@ func (m *model) syncSpecGateNotice() {
 }
 
 func (m *model) specGateNotice() (key, message, status, placeholder string) {
+	if !m.specInteractiveGatesEnabled() {
+		return "", "", "", ""
+	}
 	feature := strings.TrimSpace(m.specState.FeatureName)
 	phase := strings.TrimSpace(string(m.specState.Phase))
 	switch {
-	case m.specState.AwaitingClarificationQA:
-		total := len(m.specState.ClarificationQuestions)
-		idx := m.specState.ClarificationQuestionIdx
-		if idx < 0 {
-			idx = 0
-		}
-		if idx >= total && total > 0 {
-			idx = total - 1
-		}
-		question := ""
-		if total > 0 && idx >= 0 && idx < total {
-			question = strings.TrimSpace(m.specState.ClarificationQuestions[idx])
-		}
-		if question == "" {
-			question = "Provide the requested clarification details."
-		}
-		return "clarify_qa:" + feature + ":" + phase + ":" + fmt.Sprintf("%d", idx),
-			fmt.Sprintf("Clarification question %d/%d: %s", clamp(idx+1, 1, max(1, total)), max(1, total), question),
-			"Clarification answer pending",
-			"Answer clarification question and press Enter"
 	case m.specState.AwaitingApproval:
 		msg := reviewPendingNoticeForPhase(m.specState.Phase)
 		ph := "Spec review pending: type feedback, or press y/n"
@@ -2376,29 +2439,33 @@ func (m *model) executeSlashCommand(cmd ParsedCommand) tea.Cmd {
 			m.refreshSpecState()
 			st := m.specState
 			gate := "none"
-			switch {
-			case st.AwaitingClarificationQA:
-				gate = "clarification_answer"
-			case st.AwaitingApproval:
-				gate = "review_approval"
-			case st.AwaitingFeedback:
-				gate = "feedback"
-			case st.AwaitingStartConfirmation:
-				gate = "start_confirmation"
+			if st.ExecutionMode != specflow.ExecutionModeAutonomous {
+				switch {
+				case st.AwaitingApproval:
+					gate = "review_approval"
+				case st.AwaitingFeedback:
+					gate = "feedback"
+				case st.AwaitingStartConfirmation:
+					gate = "start_confirmation"
+				}
 			}
 			lines := []string{
 				"Spec Status",
 				fmt.Sprintf("- Feature: %s", valueOrDash(st.FeatureName)),
 				fmt.Sprintf("- Phase: %s", st.Phase),
 				fmt.Sprintf("- Mode: %s", st.Mode),
+				fmt.Sprintf("- Execution Mode: %s", valueOrDash(string(st.ExecutionMode))),
+				fmt.Sprintf("- Autonomy State: %s", valueOrDash(string(st.AutonomyState))),
 				fmt.Sprintf("- Workspace: %s", valueOrDash(st.Workspace)),
 				fmt.Sprintf("- Active: %t", st.Active),
 				fmt.Sprintf("- Armed: %t", st.Armed),
 				fmt.Sprintf("- Pending Gate: %s", gate),
-				fmt.Sprintf("- Clarification Progress: %d/%d", clamp(st.ClarificationQuestionIdx+1, 1, max(1, len(st.ClarificationQuestions))), max(1, len(st.ClarificationQuestions))),
 				fmt.Sprintf("- Current Task: %s", valueOrDash(st.CurrentTaskID)),
 				fmt.Sprintf("- Last Error: %s", valueOrDash(st.LastError)),
 				fmt.Sprintf("- Active Sessions: %s", valueOrDash(formatActiveAgents(m.activeSessionsByAgent))),
+			}
+			if st.PendingEscalation != nil {
+				lines = append(lines, fmt.Sprintf("- Escalation: %s", st.PendingEscalation.Message))
 			}
 			m.messages = append(m.messages, chatMessage{Role: "system", Content: strings.Join(lines, "\n")})
 			m.status = "Spec status shown"
@@ -2918,6 +2985,19 @@ func max(a, b int) int {
 func isSubmitKey(msg tea.KeyMsg) bool {
 	s := strings.ToLower(strings.TrimSpace(msg.String()))
 	return msg.Type == tea.KeyEnter || s == "enter" || s == "ctrl+m" || s == "ctrl+j"
+}
+
+func compactSpecStatus(status string) string {
+	status = strings.TrimSpace(status)
+	if status == "" {
+		return ""
+	}
+	if strings.HasPrefix(status, "[spec ") {
+		if end := strings.Index(status, "] "); end >= 0 && end+2 < len(status) {
+			return strings.TrimSpace(status[end+2:])
+		}
+	}
+	return status
 }
 
 func presentableError(err error) string {

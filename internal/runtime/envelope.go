@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 )
 
 // EnvelopeType distinguishes protocol messages agents can emit.
@@ -71,12 +72,13 @@ func parseEnvelope(data []byte) (*ParsedEnvelope, error) {
 		if err := decodeStrict(data, &compat); err != nil {
 			return nil, fmt.Errorf("invalid final envelope: %w", err)
 		}
+		content := strings.TrimSpace(compat.Content)
+		if content == "" {
+			content = extractFinalContentFallback(data, compat.Args)
+		}
 		env := FinalEnvelope{
 			Type:    EnvelopeTypeFinal,
-			Content: compat.Content,
-		}
-		if env.Content == "" {
-			return nil, errors.New("final envelope must contain content")
+			Content: content,
 		}
 		parsed.Final = &env
 	case EnvelopeTypeToolCall:
@@ -114,6 +116,30 @@ func parseEnvelope(data []byte) (*ParsedEnvelope, error) {
 	}
 
 	return parsed, nil
+}
+
+// parseEnvelopeWithRecovery attempts strict parsing first, then falls back to
+// extracting a single JSON object envelope from noisy model output (for
+// example: markdown fences or extra commentary around the envelope).
+func parseEnvelopeWithRecovery(data []byte) (*ParsedEnvelope, bool, error) {
+	env, err := parseEnvelope(data)
+	if err == nil {
+		return env, false, nil
+	}
+	candidate := extractEnvelopeObject(data)
+	if len(candidate) == 0 {
+		return nil, false, err
+	}
+	trimmedOriginal := bytes.TrimSpace(data)
+	trimmedCandidate := bytes.TrimSpace(candidate)
+	if bytes.Equal(trimmedOriginal, trimmedCandidate) {
+		return nil, false, err
+	}
+	recovered, recoverErr := parseEnvelope(trimmedCandidate)
+	if recoverErr != nil {
+		return nil, false, err
+	}
+	return recovered, true, nil
 }
 
 // modelEnvelopeCompat allows strict decoding when providers require a single
@@ -173,4 +199,125 @@ func isJSONObject(raw json.RawMessage) bool {
 		return false
 	}
 	return ensureDecoderEOF(dec) == nil
+}
+
+func extractEnvelopeObject(data []byte) []byte {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	for start := 0; start < len(trimmed); start++ {
+		if trimmed[start] != '{' {
+			continue
+		}
+		end, ok := findJSONObjectEnd(trimmed, start)
+		if !ok {
+			continue
+		}
+		candidate := bytes.TrimSpace(trimmed[start:end])
+		if len(candidate) == 0 || !bytes.Contains(candidate, []byte(`"type"`)) {
+			continue
+		}
+		return candidate
+	}
+	return nil
+}
+
+func findJSONObjectEnd(data []byte, start int) (int, bool) {
+	depth := 0
+	inString := false
+	escaped := false
+	for i := start; i < len(data); i++ {
+		ch := data[i]
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			switch ch {
+			case '\\':
+				escaped = true
+			case '"':
+				inString = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inString = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return i + 1, true
+			}
+			if depth < 0 {
+				return 0, false
+			}
+		}
+	}
+	return 0, false
+}
+
+func extractFinalContentFallback(raw []byte, args *json.RawMessage) string {
+	if content := extractFinalContentFromRawEnvelope(raw); content != "" {
+		return content
+	}
+	if args == nil {
+		return ""
+	}
+	return extractFinalContentFromArgs(*args)
+}
+
+func extractFinalContentFromRawEnvelope(raw []byte) string {
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return ""
+	}
+	if content := firstNonBlankMapString(obj, "content", "text", "message", "final"); content != "" {
+		return content
+	}
+	argsObj, _ := obj["args"].(map[string]any)
+	return extractFinalContentFromArgsMap(argsObj)
+}
+
+func extractFinalContentFromArgs(raw json.RawMessage) string {
+	var argsObj map[string]any
+	if err := json.Unmarshal(raw, &argsObj); err != nil {
+		return ""
+	}
+	return extractFinalContentFromArgsMap(argsObj)
+}
+
+func extractFinalContentFromArgsMap(argsObj map[string]any) string {
+	if len(argsObj) == 0 {
+		return ""
+	}
+	if content := firstNonBlankMapString(argsObj, "content", "text", "message", "final"); content != "" {
+		return content
+	}
+	embedded, _ := argsObj["json"].(string)
+	embedded = strings.TrimSpace(embedded)
+	if embedded == "" {
+		return ""
+	}
+	if strings.HasPrefix(embedded, "{") {
+		var nested map[string]any
+		if err := json.Unmarshal([]byte(embedded), &nested); err == nil {
+			return firstNonBlankMapString(nested, "content", "text", "message", "final")
+		}
+	}
+	return embedded
+}
+
+func firstNonBlankMapString(obj map[string]any, keys ...string) string {
+	for _, key := range keys {
+		value, _ := obj[key].(string)
+		value = strings.TrimSpace(value)
+		if value != "" {
+			return value
+		}
+	}
+	return ""
 }

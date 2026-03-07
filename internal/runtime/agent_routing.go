@@ -50,20 +50,36 @@ func delegatePromptKey(prompt string) string {
 func (r *Runtime) inferDelegateAgentID(delegatePrompt, parentPrompt string) string {
 	text := strings.ToLower(strings.TrimSpace(delegatePrompt + " " + parentPrompt))
 	if text == "" {
-		return r.pickAvailableDelegateAgent(agents.AgentEditor, agents.AgentPlanner, agents.AgentRunner)
+		return r.pickAvailableDelegateAgent(
+			agents.AgentEditor,
+			agents.AgentArchitect,
+			agents.AgentTester,
+			agents.AgentReviewer,
+			agents.AgentSecurityAnalyst,
+		)
 	}
 	if strings.Contains(text, "editor agent") || strings.Contains(text, "to editor") {
 		if id := r.pickAvailableDelegateAgent(agents.AgentEditor); id != "" {
 			return id
 		}
 	}
-	if strings.Contains(text, "runner agent") || strings.Contains(text, "to runner") {
-		if id := r.pickAvailableDelegateAgent(agents.AgentRunner); id != "" {
+	if strings.Contains(text, "architect agent") || strings.Contains(text, "to architect") {
+		if id := r.pickAvailableDelegateAgent(agents.AgentArchitect); id != "" {
 			return id
 		}
 	}
-	if strings.Contains(text, "planner agent") || strings.Contains(text, "to planner") {
-		if id := r.pickAvailableDelegateAgent(agents.AgentPlanner); id != "" {
+	if strings.Contains(text, "reviewer agent") || strings.Contains(text, "to reviewer") {
+		if id := r.pickAvailableDelegateAgent(agents.AgentReviewer); id != "" {
+			return id
+		}
+	}
+	if strings.Contains(text, "security analyst") || strings.Contains(text, "security_analyst") || strings.Contains(text, "to security") {
+		if id := r.pickAvailableDelegateAgent(agents.AgentSecurityAnalyst); id != "" {
+			return id
+		}
+	}
+	if strings.Contains(text, "tester agent") || strings.Contains(text, "to tester") {
+		if id := r.pickAvailableDelegateAgent(agents.AgentTester); id != "" {
 			return id
 		}
 	}
@@ -71,25 +87,55 @@ func (r *Runtime) inferDelegateAgentID(delegatePrompt, parentPrompt string) stri
 	runHints := []string{"run ", "execute", "command", "shell", "terminal", "go test", "npm test", "pytest", "benchmark"}
 	for _, h := range runHints {
 		if strings.Contains(text, h) {
-			if id := r.pickAvailableDelegateAgent(agents.AgentRunner, agents.AgentEditor, agents.AgentPlanner); id != "" {
+			if id := r.pickAvailableDelegateAgent(agents.AgentTester, agents.AgentEditor, agents.AgentArchitect); id != "" {
 				return id
 			}
 		}
 	}
-	planHints := []string{"plan", "outline", "analy", "reason", "design", "strategy", "summarize"}
+	designHints := []string{"design", "architecture", "api", "interface", "schema", "contract"}
+	for _, h := range designHints {
+		if strings.Contains(text, h) {
+			if id := r.pickAvailableDelegateAgent(agents.AgentArchitect, agents.AgentReviewer, agents.AgentEditor); id != "" {
+				return id
+			}
+		}
+	}
+	reviewHints := []string{"review", "quality", "best practice", "smell", "maintainability"}
+	for _, h := range reviewHints {
+		if strings.Contains(text, h) {
+			if id := r.pickAvailableDelegateAgent(agents.AgentReviewer, agents.AgentArchitect, agents.AgentEditor); id != "" {
+				return id
+			}
+		}
+	}
+	securityHints := []string{"security", "threat", "vulnerability", "auth", "permission", "secret", "xss", "csrf", "injection"}
+	for _, h := range securityHints {
+		if strings.Contains(text, h) {
+			if id := r.pickAvailableDelegateAgent(agents.AgentSecurityAnalyst, agents.AgentReviewer, agents.AgentArchitect); id != "" {
+				return id
+			}
+		}
+	}
+	planHints := []string{"plan", "outline", "analy", "reason", "strategy", "summarize"}
 	for _, h := range planHints {
 		if strings.Contains(text, h) {
-			if id := r.pickAvailableDelegateAgent(agents.AgentPlanner, agents.AgentEditor, agents.AgentRunner); id != "" {
+			if id := r.pickAvailableDelegateAgent(agents.AgentArchitect, agents.AgentReviewer, agents.AgentEditor); id != "" {
 				return id
 			}
 		}
 	}
 	if containsWriteKeyword(text) || strings.Contains(text, "file") || strings.Contains(text, "patch") || strings.Contains(text, "code") {
-		if id := r.pickAvailableDelegateAgent(agents.AgentEditor, agents.AgentPlanner, agents.AgentRunner); id != "" {
+		if id := r.pickAvailableDelegateAgent(agents.AgentEditor, agents.AgentArchitect, agents.AgentTester); id != "" {
 			return id
 		}
 	}
-	return r.pickAvailableDelegateAgent(agents.AgentEditor, agents.AgentPlanner, agents.AgentRunner)
+	return r.pickAvailableDelegateAgent(
+		agents.AgentEditor,
+		agents.AgentArchitect,
+		agents.AgentTester,
+		agents.AgentReviewer,
+		agents.AgentSecurityAnalyst,
+	)
 }
 
 func (r *Runtime) pickAvailableDelegateAgent(preferred ...string) string {
@@ -120,14 +166,24 @@ func (r *Runtime) routeAgentForPrompt(requestedAgentID, prompt string) (string, 
 		return requestedAgentID, ""
 	}
 
-	if hasRunnerIntent(text) {
-		if _, ok := r.agents[agents.AgentRunner]; ok {
-			return agents.AgentRunner, "runner intent"
+	if hasTesterIntent(text) {
+		if _, ok := r.agents[agents.AgentTester]; ok {
+			return agents.AgentTester, "tester intent"
 		}
 	}
-	if hasPlannerIntent(text) {
-		if _, ok := r.agents[agents.AgentPlanner]; ok {
-			return agents.AgentPlanner, "planner intent"
+	if hasArchitectIntent(text) {
+		if _, ok := r.agents[agents.AgentArchitect]; ok {
+			return agents.AgentArchitect, "architect intent"
+		}
+	}
+	if hasReviewerIntent(text) {
+		if _, ok := r.agents[agents.AgentReviewer]; ok {
+			return agents.AgentReviewer, "reviewer intent"
+		}
+	}
+	if hasSecurityIntent(text) {
+		if _, ok := r.agents[agents.AgentSecurityAnalyst]; ok {
+			return agents.AgentSecurityAnalyst, "security intent"
 		}
 	}
 	if containsWriteKeyword(text) ||
@@ -144,10 +200,10 @@ func (r *Runtime) routeAgentForPrompt(requestedAgentID, prompt string) (string, 
 	return requestedAgentID, ""
 }
 
-func hasRunnerIntent(text string) bool {
+func hasTesterIntent(text string) bool {
 	hints := []string{
 		"run ", "execute ", "command ", "shell", "terminal", "benchmark",
-		"go test", "npm test", "pnpm test", "pytest", "cargo test", "make test",
+		"go test", "npm test", "pnpm test", "pytest", "cargo test", "make test", "coverage",
 	}
 	for _, h := range hints {
 		if strings.Contains(text, h) {
@@ -157,11 +213,31 @@ func hasRunnerIntent(text string) bool {
 	return false
 }
 
-func hasPlannerIntent(text string) bool {
+func hasArchitectIntent(text string) bool {
 	hints := []string{
-		"plan ", "planning", "design ", "strategy", "analyze", "analysis",
+		"plan ", "planning", "design ", "architecture", "api", "strategy", "analyze", "analysis",
 		"think through", "break down", "approach",
 	}
+	for _, h := range hints {
+		if strings.Contains(text, h) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasReviewerIntent(text string) bool {
+	hints := []string{"review", "code review", "quality", "best practice", "smell", "maintainability"}
+	for _, h := range hints {
+		if strings.Contains(text, h) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSecurityIntent(text string) bool {
+	hints := []string{"security", "threat model", "vulnerability", "auth", "permission", "secret", "injection"}
 	for _, h := range hints {
 		if strings.Contains(text, h) {
 			return true

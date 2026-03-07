@@ -167,6 +167,26 @@ func (r *Runtime) executeRegisteredTool(ctx context.Context, p loopParams, call 
 	}
 	result, err := tool.Call(ctx, p.WorkspaceRoot, *call.Args)
 	if err != nil {
+		if call.Name == "project_tree" && strings.Contains(strings.ToLower(err.Error()), "stat base path") {
+			fallbackArgs := json.RawMessage(`{}`)
+			result, retryErr := tool.Call(ctx, p.WorkspaceRoot, fallbackArgs)
+			if retryErr == nil {
+				events <- Event{
+					Type:    EventTypeStatus,
+					AgentID: p.AgentID,
+					Message: "project_tree path not found; retried from workspace root",
+				}
+				r.logWarn(
+					"tool_error_recovery",
+					logging.F("agent", p.AgentID),
+					logging.F("tool", call.Name),
+					logging.F("id", call.ID),
+					logging.F("err", err),
+					logging.F("recovery", "project_tree fallback to root"),
+				)
+				return result, false, nil
+			}
+		}
 		return nil, false, wrap(ErrorCodeToolExecution, "execute_registered_tool", err)
 	}
 	return result, false, nil
@@ -615,8 +635,15 @@ func (r *Runtime) executeDelegateAgent(ctx context.Context, p loopParams, call *
 	if args.Prompt == "" {
 		return nil, false, errorf(ErrorCodeDelegateInput, "execute_delegate_agent", "delegate_agent requires prompt")
 	}
-	if _, ok := r.agents[args.AgentID]; !ok {
-		if fallback := r.pickAvailableDelegateAgent(agents.AgentEditor, agents.AgentPlanner, agents.AgentRunner); fallback != "" {
+	targetSpec, ok := r.agents[args.AgentID]
+	if !ok {
+		if fallback := r.pickAvailableDelegateAgent(
+			agents.AgentEditor,
+			agents.AgentArchitect,
+			agents.AgentTester,
+			agents.AgentReviewer,
+			agents.AgentSecurityAnalyst,
+		); fallback != "" {
 			events <- Event{
 				Type:    EventTypeStatus,
 				AgentID: p.AgentID,
@@ -629,6 +656,7 @@ func (r *Runtime) executeDelegateAgent(ctx context.Context, p loopParams, call *
 				logging.F("fallback_agent", fallback),
 			)
 			args.AgentID = fallback
+			targetSpec = r.agents[args.AgentID]
 		} else {
 			return nil, false, errorf(ErrorCodeDelegateInput, "execute_delegate_agent", "delegate target agent %q is not defined", args.AgentID)
 		}
@@ -719,7 +747,9 @@ func (r *Runtime) executeDelegateAgent(ctx context.Context, p loopParams, call *
 		)
 	}
 	delegatePrompt := args.Prompt
-	if args.AgentID == agents.AgentEditor {
+	delegateNeedsWrite := requiresWriteTools(args.Prompt, p.History)
+	editorHasWriteTools := isToolAllowed(targetSpec.AllowedTools, "write_file") || isToolAllowed(targetSpec.AllowedTools, "apply_patch")
+	if args.AgentID == agents.AgentEditor && delegateNeedsWrite && editorHasWriteTools {
 		delegatePrompt += "\n\nWrite constraints: when calling write_file, args must include non-empty " +
 			`"path"` + " and " + `"content"` + ". Do not emit empty path."
 	}
@@ -811,6 +841,36 @@ func normalizeToolCallArgsForTool(toolName string, raw json.RawMessage) (json.Ra
 		if marshalErr == nil {
 			return json.RawMessage(rebuilt), nil
 		}
+	case "read_file":
+		if inferred := inferStandalonePathPayload(payload); inferred != "" {
+			rebuilt, marshalErr := json.Marshal(map[string]any{"path": inferred})
+			if marshalErr == nil {
+				return json.RawMessage(rebuilt), nil
+			}
+		}
+		if inferred, ok := inferPathFromPrompt(payload); ok {
+			rebuilt, marshalErr := json.Marshal(map[string]any{"path": inferred})
+			if marshalErr == nil {
+				return json.RawMessage(rebuilt), nil
+			}
+		}
+		// Let canonicalizers infer path from prompt hint when wrapper payload is prose.
+		return json.RawMessage(`{}`), nil
+	case "project_tree":
+		if inferred := inferStandalonePathPayload(payload); inferred != "" {
+			rebuilt, marshalErr := json.Marshal(map[string]any{"path": inferred})
+			if marshalErr == nil {
+				return json.RawMessage(rebuilt), nil
+			}
+		}
+		if inferred, ok := inferPathFromPrompt(payload); ok {
+			rebuilt, marshalErr := json.Marshal(map[string]any{"path": inferred})
+			if marshalErr == nil {
+				return json.RawMessage(rebuilt), nil
+			}
+		}
+		// project_tree defaults path to ".", so tolerate free-form wrapper payloads.
+		return json.RawMessage(`{}`), nil
 	}
 	return nil, err
 }

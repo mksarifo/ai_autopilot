@@ -86,7 +86,7 @@ func (r *Router) Stream(ctx context.Context, chain []agents.ModelTarget, req Req
 		return StreamSelection{
 			Provider: provider,
 			Model:    model,
-			Events:   buffered,
+			Events:   forwardStreamWithCancel(buffered, attemptCancel),
 		}, nil
 	}
 
@@ -94,6 +94,21 @@ func (r *Router) Stream(ctx context.Context, chain []agents.ModelTarget, req Req
 		return StreamSelection{}, fmt.Errorf("no matching clients for configured model targets")
 	}
 	return StreamSelection{}, fmt.Errorf("all model targets failed: %s", strings.Join(failures, "; "))
+}
+
+func forwardStreamWithCancel(stream <-chan StreamEvent, cancel context.CancelFunc) <-chan StreamEvent {
+	if cancel == nil {
+		return stream
+	}
+	out := make(chan StreamEvent, 1)
+	go func() {
+		defer close(out)
+		defer cancel()
+		for ev := range stream {
+			out <- ev
+		}
+	}()
+	return out
 }
 
 const (

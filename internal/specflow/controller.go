@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"autopilot/internal/agents"
 	"autopilot/internal/logging"
@@ -29,9 +31,15 @@ type Controller struct {
 	maxParallelTaskWorkers  int
 	maxParallelSpawnByAgent map[string]int
 	maxDocValidationRepairs int
+	options                 Options
 }
 
 func NewController(rt *runtime.Runtime, repoRoot string, logger *logging.Logger) *Controller {
+	return NewControllerWithOptions(rt, repoRoot, logger, DefaultOptions())
+}
+
+func NewControllerWithOptions(rt *runtime.Runtime, repoRoot string, logger *logging.Logger, opts Options) *Controller {
+	opts.applyDefaults()
 	return &Controller{
 		rt:                      rt,
 		repoRoot:                repoRoot,
@@ -39,10 +47,11 @@ func NewController(rt *runtime.Runtime, repoRoot string, logger *logging.Logger)
 		armedByWorkspace:        make(map[string]bool),
 		selectedFeatureByWS:     make(map[string]string),
 		runningOpByWorkspace:    make(map[string]bool),
-		maxTaskAttemptsPerTask:  3,
-		maxParallelTaskWorkers:  3,
-		maxParallelSpawnByAgent: map[string]int{agents.AgentEditor: 2},
-		maxDocValidationRepairs: 2,
+		maxTaskAttemptsPerTask:  opts.MaxTaskRetries,
+		maxParallelTaskWorkers:  opts.SwarmWidth,
+		maxParallelSpawnByAgent: map[string]int{agents.AgentEditor: 1},
+		maxDocValidationRepairs: 4,
+		options:                 opts,
 	}
 }
 
@@ -72,6 +81,12 @@ func (c *Controller) logInfo(msg string, fields ...logging.Field) {
 func (c *Controller) logWarn(msg string, fields ...logging.Field) {
 	if c.logger != nil {
 		c.logger.Warnw(msg, append([]logging.Field{logging.F("component", "specflow")}, fields...)...)
+	}
+}
+
+func (c *Controller) logDebug(msg string, fields ...logging.Field) {
+	if c.logger != nil {
+		c.logger.Debugw(msg, append([]logging.Field{logging.F("component", "specflow")}, fields...)...)
 	}
 }
 
@@ -144,13 +159,19 @@ func (c *Controller) UseFeature(workspace, featureName string) error {
 		return fmt.Errorf("stat workflow: %w", err)
 	}
 	st := State{
-		Version:      workflowVersion,
-		Active:       false,
-		Workspace:    wsRel,
-		FeatureName:  featureName,
-		Phase:        PhaseStopped,
-		Mode:         RunModeUpdate,
-		TaskAttempts: map[string]int{},
+		Version:            workflowVersion,
+		Active:             false,
+		Workspace:          wsRel,
+		FeatureName:        featureName,
+		Phase:              PhaseStopped,
+		Mode:               RunModeUpdate,
+		ExecutionMode:      c.options.DefaultExecutionMode,
+		ApprovalPolicy:     c.options.ApprovalPolicy,
+		AssumptionPolicy:   c.options.AssumptionPolicy,
+		VerificationPolicy: c.options.VerificationPolicy,
+		EscalationPolicy:   c.options.EscalationPolicy,
+		AutonomyState:      AutonomyStateIdle,
+		TaskAttempts:       map[string]int{},
 	}
 	if err := writeStateAtomic(statePath, st); err != nil {
 		return err
@@ -168,12 +189,18 @@ func (c *Controller) Status(workspace string) (State, error) {
 	defer c.mu.Unlock()
 	if c.armedByWorkspace[wsRel] {
 		return State{
-			Version:      workflowVersion,
-			Workspace:    wsRel,
-			Phase:        PhaseArmed,
-			Mode:         RunModeNew,
-			Armed:        true,
-			TaskAttempts: map[string]int{},
+			Version:            workflowVersion,
+			Workspace:          wsRel,
+			Phase:              PhaseArmed,
+			Mode:               RunModeNew,
+			ExecutionMode:      c.options.DefaultExecutionMode,
+			ApprovalPolicy:     c.options.ApprovalPolicy,
+			AssumptionPolicy:   c.options.AssumptionPolicy,
+			VerificationPolicy: c.options.VerificationPolicy,
+			EscalationPolicy:   c.options.EscalationPolicy,
+			AutonomyState:      AutonomyStateIdle,
+			Armed:              true,
+			TaskAttempts:       map[string]int{},
 		}, nil
 	}
 	preferred := c.selectedFeatureByWS[wsRel]
@@ -262,14 +289,20 @@ func (c *Controller) Start(ctx context.Context, workspace, prompt string) (<-cha
 	c.selectedFeatureByWS[wsRel] = featureName
 	statePath := workflowPath(workspaceRoot, featureName)
 	st := State{
-		Version:       workflowVersion,
-		Active:        true,
-		Workspace:     wsRel,
-		FeatureName:   featureName,
-		Phase:         PhaseClarification,
-		Mode:          mode,
-		InitialPrompt: prompt,
-		TaskAttempts:  map[string]int{},
+		Version:            workflowVersion,
+		Active:             true,
+		Workspace:          wsRel,
+		FeatureName:        featureName,
+		Phase:              PhaseClarification,
+		Mode:               mode,
+		ExecutionMode:      c.options.DefaultExecutionMode,
+		ApprovalPolicy:     c.options.ApprovalPolicy,
+		AssumptionPolicy:   c.options.AssumptionPolicy,
+		VerificationPolicy: c.options.VerificationPolicy,
+		EscalationPolicy:   c.options.EscalationPolicy,
+		AutonomyState:      AutonomyStateRunning,
+		InitialPrompt:      prompt,
+		TaskAttempts:       map[string]int{},
 	}
 	if err := writeStateAtomic(statePath, st); err != nil {
 		c.mu.Unlock()
@@ -289,14 +322,14 @@ func (c *Controller) Start(ctx context.Context, workspace, prompt string) (<-cha
 			c.mu.Unlock()
 			return err
 		}
-		st.ClarifiedSummary = strings.TrimSpace(final)
+		st.ClarifiedSummary = boundedClarifiedSummary(final)
 		st.Active = true
 		st.Phase = PhaseClarification
-		st.ClarificationQuestions = extractClarificationQuestions(st.ClarifiedSummary, prompt, "")
+		st.ClarificationQuestions = nil
 		st.ClarificationAnswers = map[string]string{}
 		st.ClarificationQuestionIdx = 0
-		st.AwaitingClarificationQA = len(st.ClarificationQuestions) > 0
-		st.AwaitingApproval = !st.AwaitingClarificationQA
+		st.AwaitingClarificationQA = false
+		st.AwaitingApproval = false
 		st.AwaitingFeedback = false
 		st.AwaitingStartConfirmation = false
 		if err := writeStateAtomic(path, st); err != nil {
@@ -305,12 +338,8 @@ func (c *Controller) Start(ctx context.Context, workspace, prompt string) (<-cha
 		}
 		c.mu.Unlock()
 		c.emitStatus(out, PhaseClarification, featureName, "Clarification draft:\n"+compactForStatus(st.ClarifiedSummary))
-		if st.AwaitingClarificationQA {
-			c.emitStatus(out, PhaseClarification, featureName, clarificationQuestionPrompt(st))
-		} else {
-			c.emitStatus(out, PhaseClarification, featureName, "Clarification ready. Press Y to approve or N to request revision.")
-		}
-		return nil
+		c.emitStatus(out, PhaseClarification, featureName, "Clarification complete. Generating requirements.")
+		return c.generateRequirements(ctx, out, workspaceRoot, wsRel, featureName)
 	})
 }
 
@@ -327,12 +356,57 @@ func (c *Controller) Resume(ctx context.Context, workspace string) (<-chan runti
 	}
 
 	return c.runOperation(ctx, wsRel, func(out chan<- runtime.Event) error {
+		resumePhase := st.Phase
+		if resumePhase == PhaseStopped {
+			resumePhase = inferResumePhaseFromArtifacts(workspaceRoot, st.FeatureName)
+		}
+		if st.Phase == PhaseClarification && !st.AwaitingFeedback {
+			c.emitStatus(out, PhaseClarification, st.FeatureName, "Resuming from clarification. Generating requirements.")
+			return c.generateRequirements(ctx, out, workspaceRoot, wsRel, st.FeatureName)
+		}
+		if st.ExecutionMode == ExecutionModeAutonomous {
+			if st.PendingEscalation != nil {
+				resumed, err := c.prepareAutonomousResume(workspaceRoot, wsRel, st.FeatureName)
+				if err != nil {
+					return err
+				}
+				if !resumed {
+					c.emitStatus(out, st.Phase, st.FeatureName, "Autonomous workflow is awaiting escalation handling: "+st.PendingEscalation.Message)
+					return nil
+				}
+				resumePhase = inferResumePhaseFromArtifacts(workspaceRoot, st.FeatureName)
+				c.emitStatus(out, resumePhase, st.FeatureName, "Resuming autonomous execution after previous failure.")
+			}
+			if st.Phase == PhaseStopped {
+				switch resumePhase {
+				case PhaseRequirements:
+					return c.generateRequirements(ctx, out, workspaceRoot, wsRel, st.FeatureName)
+				case PhaseDesign:
+					return c.generateDesign(ctx, out, workspaceRoot, wsRel, st.FeatureName, "")
+				case PhaseTasks:
+					return c.generateTasks(ctx, out, workspaceRoot, wsRel, st.FeatureName, "")
+				case PhaseCompleted:
+					c.emitStatus(out, PhaseCompleted, st.FeatureName, "All tasks are completed.")
+					return nil
+				default:
+					return c.executeAutonomousTasksLoop(ctx, out, workspaceRoot, wsRel, st.FeatureName)
+				}
+			}
+			switch resumePhase {
+			case PhaseRequirements:
+				return c.generateDesign(ctx, out, workspaceRoot, wsRel, st.FeatureName, "")
+			case PhaseDesign:
+				return c.generateTasks(ctx, out, workspaceRoot, wsRel, st.FeatureName, "")
+			case PhaseTasks, PhaseReadyToExecute, PhaseExecuting, PhaseStopped:
+				return c.executeAutonomousTasksLoop(ctx, out, workspaceRoot, wsRel, st.FeatureName)
+			case PhaseCompleted:
+				c.emitStatus(out, PhaseCompleted, st.FeatureName, "All tasks are completed.")
+				return nil
+			}
+		}
 		switch {
 		case st.Armed || st.Phase == PhaseArmed:
 			c.emitStatus(out, PhaseArmed, st.FeatureName, "Spec mode is armed. Enter a prompt to start.")
-			return nil
-		case st.AwaitingClarificationQA:
-			c.emitStatus(out, st.Phase, st.FeatureName, clarificationQuestionPrompt(st))
 			return nil
 		case st.AwaitingApproval:
 			c.emitStatus(out, st.Phase, st.FeatureName, reviewPendingMessage(st.Phase))
@@ -343,7 +417,21 @@ func (c *Controller) Resume(ctx context.Context, workspace string) (<-chan runti
 		case st.AwaitingStartConfirmation:
 			c.emitStatus(out, PhaseReadyToExecute, st.FeatureName, "Ready to execute tasks. Press Y to start development.")
 			return nil
-		case st.Phase == PhaseExecuting || st.Phase == PhaseStopped || st.Phase == PhaseReadyToExecute:
+		case st.Phase == PhaseStopped:
+			switch resumePhase {
+			case PhaseRequirements:
+				c.emitStatus(out, PhaseRequirements, st.FeatureName, "Resuming stopped workflow. Regenerating requirements.")
+				return c.generateRequirements(ctx, out, workspaceRoot, wsRel, st.FeatureName)
+			case PhaseDesign:
+				c.emitStatus(out, PhaseDesign, st.FeatureName, "Resuming stopped workflow. Regenerating design.")
+				return c.generateDesign(ctx, out, workspaceRoot, wsRel, st.FeatureName, "")
+			case PhaseTasks:
+				c.emitStatus(out, PhaseTasks, st.FeatureName, "Resuming stopped workflow. Regenerating tasks.")
+				return c.generateTasks(ctx, out, workspaceRoot, wsRel, st.FeatureName, "")
+			default:
+				return c.executeTasksLoop(ctx, out, workspaceRoot, wsRel, st.FeatureName)
+			}
+		case st.Phase == PhaseExecuting || st.Phase == PhaseReadyToExecute:
 			return c.executeTasksLoop(ctx, out, workspaceRoot, wsRel, st.FeatureName)
 		case st.Phase == PhaseCompleted:
 			c.emitStatus(out, PhaseCompleted, st.FeatureName, "All tasks are completed.")
@@ -353,6 +441,27 @@ func (c *Controller) Resume(ctx context.Context, workspace string) (<-chan runti
 			return nil
 		}
 	})
+}
+
+func inferResumePhaseFromArtifacts(workspaceRoot, featureName string) Phase {
+	if !workflowDocumentValid(requirementsPath(workspaceRoot, featureName), validateRequirementsDocument) {
+		return PhaseRequirements
+	}
+	if !workflowDocumentValid(designPath(workspaceRoot, featureName), validateDesignDocument) {
+		return PhaseDesign
+	}
+	if !workflowDocumentValid(tasksPath(workspaceRoot, featureName), validateTasksDocument) {
+		return PhaseTasks
+	}
+	return PhaseExecuting
+}
+
+func workflowDocumentValid(path string, validator func(string) error) bool {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	return validator(string(raw)) == nil
 }
 
 func (c *Controller) Approve(ctx context.Context, workspace string) (<-chan runtime.Event, error) {
@@ -371,9 +480,6 @@ func (c *Controller) Approve(ctx context.Context, workspace string) (<-chan runt
 
 		if st.AwaitingStartConfirmation {
 			return c.executeTasksLoop(ctx, out, workspaceRoot, wsRel, st.FeatureName)
-		}
-		if st.AwaitingClarificationQA {
-			return fmt.Errorf("clarification questions are still pending; answer the current question before approving")
 		}
 		if !st.AwaitingApproval {
 			return fmt.Errorf("no spec document is currently awaiting approval")
@@ -431,9 +537,6 @@ func (c *Controller) Reject(workspace string) error {
 		st.AwaitingFeedback = false
 		return writeStateAtomic(path, st)
 	}
-	if st.AwaitingClarificationQA {
-		return fmt.Errorf("clarification questions are pending; provide an answer first")
-	}
 	if !st.AwaitingApproval {
 		return fmt.Errorf("no review is awaiting approval")
 	}
@@ -464,11 +567,8 @@ func (c *Controller) SubmitFeedback(ctx context.Context, workspace, feedback str
 		if err != nil {
 			return err
 		}
-		if !st.AwaitingFeedback && !st.AwaitingApproval && !st.AwaitingClarificationQA {
+		if !st.AwaitingFeedback && !st.AwaitingApproval {
 			return fmt.Errorf("workflow is not waiting for feedback")
-		}
-		if st.AwaitingClarificationQA {
-			return c.answerClarificationQuestion(out, workspaceRoot, wsRel, st, feedback)
 		}
 		if st.AwaitingApproval {
 			c.mu.Lock()
@@ -492,25 +592,23 @@ func (c *Controller) SubmitFeedback(ctx context.Context, workspace, feedback str
 				c.mu.Unlock()
 				return err
 			}
-			latest.ClarifiedSummary = strings.TrimSpace(final)
-			latest.ClarificationQuestions = extractClarificationQuestions(latest.ClarifiedSummary, latest.InitialPrompt, feedback)
-			latest.ClarificationAnswers = map[string]string{}
+			latest.ClarifiedSummary = boundedClarifiedSummary(final)
+			latest.ClarificationQuestions = nil
+			if latest.ClarificationAnswers == nil {
+				latest.ClarificationAnswers = map[string]string{}
+			}
 			latest.ClarificationQuestionIdx = 0
-			latest.AwaitingClarificationQA = len(latest.ClarificationQuestions) > 0
+			latest.AwaitingClarificationQA = false
 			latest.AwaitingFeedback = false
-			latest.AwaitingApproval = !latest.AwaitingClarificationQA
+			latest.AwaitingApproval = false
 			if err := writeStateAtomic(path, latest); err != nil {
 				c.mu.Unlock()
 				return err
 			}
 			c.mu.Unlock()
 			c.emitStatus(out, PhaseClarification, st.FeatureName, "Clarification draft:\n"+compactForStatus(latest.ClarifiedSummary))
-			if latest.AwaitingClarificationQA {
-				c.emitStatus(out, PhaseClarification, st.FeatureName, clarificationQuestionPrompt(latest))
-			} else {
-				c.emitStatus(out, PhaseClarification, st.FeatureName, "Clarification revised. Press Y to approve or N for more changes.")
-			}
-			return nil
+			c.emitStatus(out, PhaseClarification, st.FeatureName, "Clarification revised. Generating requirements.")
+			return c.generateRequirements(ctx, out, workspaceRoot, wsRel, st.FeatureName)
 		case PhaseRequirements:
 			return c.generateRequirements(ctx, out, workspaceRoot, wsRel, st.FeatureName, feedback)
 		case PhaseDesign:
@@ -534,6 +632,12 @@ func (c *Controller) generateRequirements(ctx context.Context, out chan<- runtim
 	if err := ensureFileExists(reqAbs); err != nil {
 		return err
 	}
+	previousContent := ""
+	if raw, err := os.ReadFile(reqAbs); err == nil {
+		previousContent = string(raw)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("read existing requirements: %w", err)
+	}
 
 	c.mu.Lock()
 	st, path, err := c.loadFeatureStateByNameLocked(workspaceRoot, wsRel, featureName)
@@ -541,11 +645,33 @@ func (c *Controller) generateRequirements(ctx context.Context, out chan<- runtim
 	if err != nil {
 		return err
 	}
-	prompt := buildRequirementsPrompt(reqRel, st.ClarifiedSummary, fb)
-	if err := c.generateDocWithValidation(ctx, out, wsRel, featureName, PhaseRequirements, reqAbs, agents.AgentPlanner, prompt, validateRequirementsDocument); err != nil {
+	answerCount := 0
+	if st.ClarificationAnswers != nil {
+		for _, ans := range st.ClarificationAnswers {
+			if strings.TrimSpace(ans) != "" && !strings.EqualFold(strings.TrimSpace(ans), "(unanswered)") {
+				answerCount++
+			}
+		}
+	}
+	c.logDebug(
+		"spec_requirements_context",
+		logging.F("workspace", wsRel),
+		logging.F("feature", featureName),
+		logging.F("clarification_questions", len(st.ClarificationQuestions)),
+		logging.F("clarification_answers", answerCount),
+		logging.F("feedback_len", len(fb)),
+	)
+	prompt := buildMissionDirective(featureName, st.InitialPrompt, st) + "\n\n" + buildRequirementsPrompt(reqRel, st.ClarifiedSummary, st.ClarificationQuestions, st.ClarificationAnswers, fb)
+	validator := func(content string) error {
+		if err := validateRequirementsDocument(content); err != nil {
+			return err
+		}
+		return validateFeedbackIncorporation(content, previousContent, fb)
+	}
+	requirementsAgent := c.pickSpecAgent(agents.AgentArchitect, agents.AgentEditor, agents.AgentOrchestrator)
+	if err := c.generateDocWithValidation(ctx, out, wsRel, featureName, PhaseRequirements, reqAbs, requirementsAgent, prompt, validator); err != nil {
 		return err
 	}
-	c.emitStatus(out, PhaseRequirements, featureName, "Requirements ready. Press Y to approve or N to revise.")
 	c.mu.Lock()
 	latest, path, err := c.loadFeatureStateByNameLocked(workspaceRoot, wsRel, featureName)
 	if err != nil {
@@ -553,16 +679,22 @@ func (c *Controller) generateRequirements(ctx context.Context, out chan<- runtim
 		return err
 	}
 	latest.Phase = PhaseRequirements
-	latest.AwaitingClarificationQA = false
-	latest.AwaitingApproval = true
-	latest.AwaitingFeedback = false
-	latest.AwaitingStartConfirmation = false
+	setDocumentReadyState(&latest)
 	latest.Active = true
 	if err := writeStateAtomic(path, latest); err != nil {
 		c.mu.Unlock()
 		return err
 	}
 	c.mu.Unlock()
+	if latest.ExecutionMode == ExecutionModeAutonomous {
+		c.emitStatus(out, PhaseRequirements, featureName, "Requirements ready. Generating design.")
+		return c.generateDesign(ctx, out, workspaceRoot, wsRel, featureName, "")
+	}
+	if strings.TrimSpace(fb) != "" {
+		c.emitStatus(out, PhaseRequirements, featureName, "Feedback applied to requirements.md. Requirements ready. Press Y to approve or N to revise.")
+	} else {
+		c.emitStatus(out, PhaseRequirements, featureName, "Requirements ready. Press Y to approve or N to revise.")
+	}
 	return nil
 }
 
@@ -576,11 +708,23 @@ func (c *Controller) generateDesign(ctx context.Context, out chan<- runtime.Even
 	if err := ensureFileExists(designAbs); err != nil {
 		return err
 	}
-	prompt := buildDesignPrompt(reqRel, designRel, feedback)
-	if err := c.generateDocWithValidation(ctx, out, wsRel, featureName, PhaseDesign, designAbs, agents.AgentPlanner, prompt, validateDesignDocument); err != nil {
+	previousContent := ""
+	if raw, err := os.ReadFile(designAbs); err == nil {
+		previousContent = string(raw)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("read existing design: %w", err)
+	}
+	prompt := buildMissionDirective(featureName, "", State{}) + "\n\n" + buildDesignPrompt(reqRel, designRel, feedback)
+	validator := func(content string) error {
+		if err := validateDesignDocument(content); err != nil {
+			return err
+		}
+		return validateFeedbackIncorporation(content, previousContent, feedback)
+	}
+	designAgent := c.pickSpecAgent(agents.AgentArchitect, agents.AgentOrchestrator, agents.AgentEditor)
+	if err := c.generateDocWithValidation(ctx, out, wsRel, featureName, PhaseDesign, designAbs, designAgent, prompt, validator); err != nil {
 		return err
 	}
-	c.emitStatus(out, PhaseDesign, featureName, "Design ready. Press Y to approve or N to revise.")
 	c.mu.Lock()
 	latest, path, err := c.loadFeatureStateByNameLocked(workspaceRoot, wsRel, featureName)
 	if err != nil {
@@ -588,16 +732,22 @@ func (c *Controller) generateDesign(ctx context.Context, out chan<- runtime.Even
 		return err
 	}
 	latest.Phase = PhaseDesign
-	latest.AwaitingClarificationQA = false
-	latest.AwaitingApproval = true
-	latest.AwaitingFeedback = false
-	latest.AwaitingStartConfirmation = false
+	setDocumentReadyState(&latest)
 	latest.Active = true
 	if err := writeStateAtomic(path, latest); err != nil {
 		c.mu.Unlock()
 		return err
 	}
 	c.mu.Unlock()
+	if latest.ExecutionMode == ExecutionModeAutonomous {
+		c.emitStatus(out, PhaseDesign, featureName, "Design ready. Generating tasks.")
+		return c.generateTasks(ctx, out, workspaceRoot, wsRel, featureName, "")
+	}
+	if strings.TrimSpace(feedback) != "" {
+		c.emitStatus(out, PhaseDesign, featureName, "Feedback applied to design.md. Design ready. Press Y to approve or N to revise.")
+	} else {
+		c.emitStatus(out, PhaseDesign, featureName, "Design ready. Press Y to approve or N to revise.")
+	}
 	return nil
 }
 
@@ -614,11 +764,29 @@ func (c *Controller) generateTasks(ctx context.Context, out chan<- runtime.Event
 	if err := ensureFileExists(tasksAbs); err != nil {
 		return err
 	}
-	prompt := buildTasksPrompt(reqRel, designRel, tasksRel, feedback)
-	if err := c.generateDocWithValidation(ctx, out, wsRel, featureName, PhaseTasks, tasksAbs, agents.AgentPlanner, prompt, validateTasksDocument); err != nil {
+	previousContent := ""
+	if raw, err := os.ReadFile(tasksAbs); err == nil {
+		previousContent = string(raw)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("read existing tasks: %w", err)
+	}
+	requireBootstrap, bootstrapSummary := detectWorkspaceBootstrapNeeds(workspaceRoot)
+	prompt := buildMissionDirective(featureName, "", State{}) + "\n\n" + buildTasksPrompt(reqRel, designRel, tasksRel, feedback, requireBootstrap, bootstrapSummary)
+	validator := func(content string) error {
+		if err := validateTasksDocument(content); err != nil {
+			return err
+		}
+		if requireBootstrap {
+			if err := validateTasksIncludeBootstrap(content); err != nil {
+				return err
+			}
+		}
+		return validateFeedbackIncorporation(content, previousContent, feedback)
+	}
+	tasksAgent := c.pickSpecAgent(agents.AgentArchitect, agents.AgentEditor, agents.AgentOrchestrator)
+	if err := c.generateDocWithValidation(ctx, out, wsRel, featureName, PhaseTasks, tasksAbs, tasksAgent, prompt, validator); err != nil {
 		return err
 	}
-	c.emitStatus(out, PhaseTasks, featureName, "Tasks ready. Press Y to approve or N to revise.")
 	c.mu.Lock()
 	latest, path, err := c.loadFeatureStateByNameLocked(workspaceRoot, wsRel, featureName)
 	if err != nil {
@@ -626,16 +794,25 @@ func (c *Controller) generateTasks(ctx context.Context, out chan<- runtime.Event
 		return err
 	}
 	latest.Phase = PhaseTasks
-	latest.AwaitingClarificationQA = false
-	latest.AwaitingApproval = true
-	latest.AwaitingFeedback = false
-	latest.AwaitingStartConfirmation = false
+	setDocumentReadyState(&latest)
 	latest.Active = true
 	if err := writeStateAtomic(path, latest); err != nil {
 		c.mu.Unlock()
 		return err
 	}
 	c.mu.Unlock()
+	if _, err := c.syncTaskGraphFromMarkdown(workspaceRoot, featureName); err != nil {
+		return err
+	}
+	if latest.ExecutionMode == ExecutionModeAutonomous {
+		c.emitStatus(out, PhaseTasks, featureName, "Task graph ready. Starting autonomous execution.")
+		return c.executeAutonomousTasksLoop(ctx, out, workspaceRoot, wsRel, featureName)
+	}
+	if strings.TrimSpace(feedback) != "" {
+		c.emitStatus(out, PhaseTasks, featureName, "Feedback applied to tasks.md. Tasks ready. Press Y to approve or N to revise.")
+	} else {
+		c.emitStatus(out, PhaseTasks, featureName, "Tasks ready. Press Y to approve or N to revise.")
+	}
 	return nil
 }
 
@@ -660,42 +837,124 @@ func (c *Controller) generateDocWithValidation(
 	}
 	docRel = filepath.ToSlash(docRel)
 	writePrefix := specDocWritePrefix(featureName)
+	basePrompt := strings.TrimSpace(prompt)
 
 	var lastErr error
 	for attempt := 1; attempt <= c.maxDocValidationRepairs; attempt++ {
-		if _, err := c.runAgent(ctx, out, workspaceRel, agentID, prompt, nil, []string{specDocWritePrefix(featureName)}, nil, false); err != nil {
+		c.logDebug(
+			"spec_doc_generation_attempt",
+			logging.F("workspace", workspaceRel),
+			logging.F("feature", featureName),
+			logging.F("phase", phase),
+			logging.F("attempt", attempt),
+			logging.F("prompt_len", len(prompt)),
+			logging.F("doc", docRel),
+		)
+		runCfg := agentRunConfig{
+			writeScopePrefixes:        []string{specDocWritePrefix(featureName)},
+			autoReflect:               false,
+			disableDelegation:         agentID != agents.AgentOrchestrator,
+			autoApprovePatches:        true,
+			autoApproveSensitiveTools: false,
+		}
+		if _, err := c.runAgentWithConfig(ctx, out, workspaceRel, agentID, prompt, runCfg); err != nil {
 			lastErr = err
-			c.emitStatus(out, phase, featureName, fmt.Sprintf("generation failed (attempt %d/%d): %v", attempt, c.maxDocValidationRepairs, err))
-			prompt = fmt.Sprintf(
-				"Previous generation failed: %v. Overwrite and rewrite the whole file at %s using write_file only (overwrite=true, create_dirs=true). "+
-					"You must only write inside %s and must not create or modify prompts/autopilot_spec.txt.",
-				err,
-				docRel,
-				writePrefix,
+			c.logDebug(
+				"spec_doc_generation_error",
+				logging.F("workspace", workspaceRel),
+				logging.F("feature", featureName),
+				logging.F("phase", phase),
+				logging.F("attempt", attempt),
+				logging.F("err", err),
 			)
+			c.emitStatus(out, phase, featureName, fmt.Sprintf("generation failed (attempt %d/%d): %v", attempt, c.maxDocValidationRepairs, err))
+			prompt = buildDocRepairPrompt(phase, basePrompt, docRel, writePrefix, err, attempt)
 			continue
 		}
 		raw, err := os.ReadFile(docAbsPath)
 		if err != nil {
 			lastErr = fmt.Errorf("read generated document: %w", err)
-			continue
-		}
-		if err := validator(string(raw)); err != nil {
-			lastErr = err
-			c.emitStatus(out, phase, featureName, fmt.Sprintf("validation failed (attempt %d/%d): %v", attempt, c.maxDocValidationRepairs, err))
-			prompt = fmt.Sprintf(
-				"The last %s is invalid: %v. Overwrite and rewrite the whole file at %s (write_file with overwrite=true, create_dirs=true) to satisfy all required sections and structure. "+
-					"You must only write inside %s and must not create or modify prompts/autopilot_spec.txt.",
-				phase,
-				err,
-				docRel,
-				writePrefix,
+			c.logDebug(
+				"spec_doc_read_error",
+				logging.F("workspace", workspaceRel),
+				logging.F("feature", featureName),
+				logging.F("phase", phase),
+				logging.F("attempt", attempt),
+				logging.F("err", lastErr),
 			)
 			continue
 		}
+		c.logDebug(
+			"spec_doc_generated",
+			logging.F("workspace", workspaceRel),
+			logging.F("feature", featureName),
+			logging.F("phase", phase),
+			logging.F("attempt", attempt),
+			logging.F("bytes", len(raw)),
+		)
+		if err := validator(string(raw)); err != nil {
+			lastErr = err
+			c.logDebug(
+				"spec_doc_validation_error",
+				logging.F("workspace", workspaceRel),
+				logging.F("feature", featureName),
+				logging.F("phase", phase),
+				logging.F("attempt", attempt),
+				logging.F("err", err),
+			)
+			c.emitStatus(out, phase, featureName, fmt.Sprintf("validation failed (attempt %d/%d): %v", attempt, c.maxDocValidationRepairs, err))
+			prompt = buildDocRepairPrompt(phase, basePrompt, docRel, writePrefix, err, attempt)
+			continue
+		}
+		c.logDebug(
+			"spec_doc_validation_ok",
+			logging.F("workspace", workspaceRel),
+			logging.F("feature", featureName),
+			logging.F("phase", phase),
+			logging.F("attempt", attempt),
+		)
 		return nil
 	}
 	return c.markFailedByName(workspaceRel, featureName, phase, fmt.Errorf("document generation failed: %w", lastErr))
+}
+
+func buildDocRepairPrompt(phase Phase, basePrompt, docRel, writePrefix string, cause error, attempt int) string {
+	var b strings.Builder
+	b.WriteString(basePrompt)
+	b.WriteString("\n\n---\n")
+	b.WriteString(fmt.Sprintf("REPAIR MODE (attempt %d): previous output invalid or failed.\n", attempt))
+	b.WriteString("Latest error:\n")
+	b.WriteString(strings.TrimSpace(fmt.Sprintf("%v", cause)))
+	b.WriteString("\n\nHard requirements for this retry:\n")
+	b.WriteString("- Perform exactly one write_file call that overwrites this exact file: ")
+	b.WriteString(docRel)
+	b.WriteString(" (create_dirs=true, overwrite=true).\n")
+	b.WriteString("- Return only JSON envelopes (no plain text, no markdown code fences).\n")
+	b.WriteString("- One envelope per assistant reply; this retry is multi-turn (write_file turn, then final turn).\n")
+	b.WriteString("- The first envelope in this retry must be that write_file tool_call.\n")
+	b.WriteString("- Do not emit final before write_file succeeds.\n")
+	b.WriteString("- Never output meta/protocol chatter like \"Invalid input\", \"Understood\", or \"Protocol violation\".\n")
+	b.WriteString("- Do not create or modify any other file.\n")
+	b.WriteString("- Do not write under prompts/.\n")
+	b.WriteString("- You must only write inside ")
+	b.WriteString(writePrefix)
+	b.WriteString(".\n")
+	switch phase {
+	case PhaseRequirements:
+		b.WriteString("- Ensure requirements follow the exact template and include at least 7 requirement sections.\n")
+		b.WriteString("- Each requirement must include User Story and at least 3 EARS SHALL criteria.\n")
+	case PhaseDesign:
+		b.WriteString("- Ensure design includes all required sections with deep implementation details.\n")
+		b.WriteString("- Components and Interfaces must include at least 3 component subsections (### headings).\n")
+		b.WriteString("- Testing Strategy must explicitly cover unit, integration, and e2e.\n")
+	case PhaseTasks:
+		b.WriteString("- tasks.md must start with '# Implementation Plan'.\n")
+		b.WriteString("- Use only checkbox numbered lines in canonical format: '- [ ] 1. ...' and '- [ ] 1.1 ...'.\n")
+		b.WriteString("- Include at least 12 coding tasks, each with implementation detail bullets and '_Requirements: ..._' line.\n")
+		b.WriteString("- Include [parallel:<group>] tags for independent tasks.\n")
+	}
+	b.WriteString("After write_file succeeds, return final envelope.\n")
+	return b.String()
 }
 
 func (c *Controller) executeTasksLoop(ctx context.Context, out chan<- runtime.Event, workspaceRoot, wsRel, featureName string) error {
@@ -942,7 +1201,34 @@ func (c *Controller) runTaskWithRetry(
 	var lastErr error
 	for attempts < c.maxTaskAttemptsPerTask {
 		attempts++
-		prompt := buildTaskExecutionPrompt(reqRel, designRel, tasksRel, task, attempts, lastErr)
+		reqAbs := filepath.Join(workspaceRoot, filepath.FromSlash(reqRel))
+		designAbs := filepath.Join(workspaceRoot, filepath.FromSlash(designRel))
+		reqRaw, reqErr := os.ReadFile(reqAbs)
+		if reqErr != nil {
+			return fmt.Errorf("read requirements reference %s: %w", reqRel, reqErr)
+		}
+		designRaw, designErr := os.ReadFile(designAbs)
+		if designErr != nil {
+			return fmt.Errorf("read design reference %s: %w", designRel, designErr)
+		}
+		if strings.TrimSpace(string(reqRaw)) == "" {
+			return fmt.Errorf("requirements reference %s is empty", reqRel)
+		}
+		if strings.TrimSpace(string(designRaw)) == "" {
+			return fmt.Errorf("design reference %s is empty", designRel)
+		}
+		reqRef := compactTaskReference(string(reqRaw), 3500, 1200)
+		designRef := compactTaskReference(string(designRaw), 3500, 1200)
+		prompt := buildTaskExecutionPrompt(
+			reqRel,
+			reqRef,
+			designRel,
+			designRef,
+			tasksRel,
+			task,
+			attempts,
+			lastErr,
+		)
 		_, runErr := c.runAgent(
 			ctx,
 			out,
@@ -970,6 +1256,22 @@ func (c *Controller) runTaskWithRetry(
 		}
 		c.mu.Unlock()
 		if attempts < c.maxTaskAttemptsPerTask {
+			if delay := transientTaskRetryDelay(runErr); delay > 0 {
+				c.emitStatus(
+					out,
+					PhaseExecuting,
+					featureName,
+					fmt.Sprintf("Task %s hit transient model/provider failure; retrying in %s (%d/%d)", task.Number, delay.Round(time.Second), attempts, c.maxTaskAttemptsPerTask),
+				)
+				timer := time.NewTimer(delay)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return ctx.Err()
+				case <-timer.C:
+				}
+				continue
+			}
 			c.emitStatus(
 				out,
 				PhaseExecuting,
@@ -1011,59 +1313,6 @@ func summarizeTaskFailures(failed []taskRunResult) string {
 	return fmt.Sprintf("failed tasks %s", strings.Join(parts, ", "))
 }
 
-func (c *Controller) answerClarificationQuestion(out chan<- runtime.Event, workspaceRoot, wsRel string, st State, answer string) error {
-	c.mu.Lock()
-	latest, path, err := c.loadFeatureStateByNameLocked(workspaceRoot, wsRel, st.FeatureName)
-	if err != nil {
-		c.mu.Unlock()
-		return err
-	}
-	if !latest.AwaitingClarificationQA || len(latest.ClarificationQuestions) == 0 {
-		c.mu.Unlock()
-		return fmt.Errorf("clarification is not waiting for a question answer")
-	}
-	if latest.ClarificationAnswers == nil {
-		latest.ClarificationAnswers = make(map[string]string)
-	}
-	idx := latest.ClarificationQuestionIdx
-	if idx < 0 {
-		idx = 0
-	}
-	if idx >= len(latest.ClarificationQuestions) {
-		idx = len(latest.ClarificationQuestions) - 1
-	}
-	question := strings.TrimSpace(latest.ClarificationQuestions[idx])
-	if question == "" {
-		question = fmt.Sprintf("Question %d", idx+1)
-	}
-	latest.ClarificationAnswers[question] = strings.TrimSpace(answer)
-	latest.ClarificationQuestionIdx = idx + 1
-	if latest.ClarificationQuestionIdx < len(latest.ClarificationQuestions) {
-		if err := writeStateAtomic(path, latest); err != nil {
-			c.mu.Unlock()
-			return err
-		}
-		nextPrompt := clarificationQuestionPrompt(latest)
-		c.mu.Unlock()
-		c.emitStatus(out, PhaseClarification, latest.FeatureName, nextPrompt)
-		return nil
-	}
-	latest.ClarifiedSummary = mergeClarificationWithAnswers(latest.ClarifiedSummary, latest)
-	latest.AwaitingClarificationQA = false
-	latest.AwaitingApproval = true
-	latest.AwaitingFeedback = false
-	latest.AwaitingStartConfirmation = false
-	latest.Active = true
-	if err := writeStateAtomic(path, latest); err != nil {
-		c.mu.Unlock()
-		return err
-	}
-	c.mu.Unlock()
-	c.emitStatus(out, PhaseClarification, latest.FeatureName, "Clarification draft:\n"+compactForStatus(latest.ClarifiedSummary))
-	c.emitStatus(out, PhaseClarification, latest.FeatureName, "Clarification complete. Press Y to approve or N to request revision.")
-	return nil
-}
-
 func reviewPendingMessage(phase Phase) string {
 	switch phase {
 	case PhaseRequirements:
@@ -1079,6 +1328,43 @@ func reviewPendingMessage(phase Phase) string {
 	}
 }
 
+func setDocumentReadyState(st *State) {
+	if st == nil {
+		return
+	}
+	st.AwaitingClarificationQA = false
+	st.AwaitingFeedback = false
+	st.AwaitingStartConfirmation = false
+	st.AwaitingApproval = st.ExecutionMode != ExecutionModeAutonomous
+}
+
+func (c *Controller) pickSpecAgent(preferred ...string) string {
+	for _, id := range preferred {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if c.rt != nil && c.rt.HasAgent(id) {
+			return id
+		}
+	}
+	if len(preferred) > 0 {
+		return strings.TrimSpace(preferred[0])
+	}
+	return agents.AgentOrchestrator
+}
+
+type agentRunConfig struct {
+	history                   []models.Message
+	writeScopePrefixes        []string
+	blockedWritePrefixes      []string
+	disableTools              bool
+	autoReflect               bool
+	disableDelegation         bool
+	autoApprovePatches        bool
+	autoApproveSensitiveTools bool
+}
+
 func (c *Controller) runAgent(
 	ctx context.Context,
 	out chan<- runtime.Event,
@@ -1088,39 +1374,125 @@ func (c *Controller) runAgent(
 	blockedWritePrefixes []string,
 	disableTools bool,
 ) (string, error) {
+	return c.runAgentWithConfig(ctx, out, workspaceRel, agentID, prompt, agentRunConfig{
+		history:              history,
+		writeScopePrefixes:   writeScopePrefixes,
+		blockedWritePrefixes: blockedWritePrefixes,
+		disableTools:         disableTools,
+		autoReflect:          false,
+		disableDelegation:    true,
+		autoApprovePatches:   true,
+	})
+}
+
+func (c *Controller) runAgentWithConfig(
+	ctx context.Context,
+	out chan<- runtime.Event,
+	workspaceRel, agentID, prompt string,
+	cfg agentRunConfig,
+) (string, error) {
+	c.logDebug(
+		"spec_run_agent_start",
+		logging.F("workspace", workspaceRel),
+		logging.F("agent", agentID),
+		logging.F("prompt_len", len(prompt)),
+		logging.F("history_len", len(cfg.history)),
+		logging.F("disable_tools", cfg.disableTools),
+		logging.F("auto_reflect", cfg.autoReflect),
+		logging.F("disable_delegation", cfg.disableDelegation),
+		logging.F("write_scope_count", len(cfg.writeScopePrefixes)),
+		logging.F("blocked_write_scope_count", len(cfg.blockedWritePrefixes)),
+	)
+	patchDecisions := make(chan runtime.PatchDecision, 16)
+	toolApprovals := make(chan runtime.ToolApproval, 16)
 	events, err := c.rt.RunSession(ctx, runtime.SessionParams{
 		UserInput:            prompt,
 		AgentID:              agentID,
 		Workspace:            workspaceRel,
-		History:              history,
+		History:              cfg.history,
+		PatchDecisions:       patchDecisions,
+		ToolApprovals:        toolApprovals,
 		AutoRoute:            false,
-		AutoReflect:          false,
-		DisableDelegation:    true,
-		DisableTools:         disableTools,
-		WriteScopePrefixes:   writeScopePrefixes,
-		BlockedWritePrefixes: blockedWritePrefixes,
+		AutoReflect:          cfg.autoReflect,
+		DisableDelegation:    cfg.disableDelegation,
+		DisableTools:         cfg.disableTools,
+		WriteScopePrefixes:   cfg.writeScopePrefixes,
+		BlockedWritePrefixes: cfg.blockedWritePrefixes,
 	})
 	if err != nil {
+		c.logDebug(
+			"spec_run_agent_start_error",
+			logging.F("workspace", workspaceRel),
+			logging.F("agent", agentID),
+			logging.F("err", err),
+		)
 		return "", err
 	}
 	final := ""
+	eventCount := 0
+	doneSeen := false
 	for ev := range events {
+		eventCount++
+		switch ev.Type {
+		case runtime.EventTypePatchPreview:
+			if cfg.autoApprovePatches && strings.TrimSpace(ev.PatchID) != "" {
+				patchDecisions <- runtime.PatchDecision{ID: ev.PatchID, Approve: true}
+			}
+		case runtime.EventTypeToolConfirm:
+			if strings.TrimSpace(ev.ConfirmID) != "" {
+				approve := cfg.autoApproveSensitiveTools
+				toolApprovals <- runtime.ToolApproval{ID: ev.ConfirmID, Tool: ev.ToolName, Approve: approve}
+			}
+		}
 		if out != nil {
 			out <- ev
 		}
 		if ev.Type == runtime.EventTypeDone {
 			final = strings.TrimSpace(ev.Content)
+			doneSeen = true
 		}
 		if ev.Type == runtime.EventTypeError {
 			if ev.Err != nil {
+				c.logDebug(
+					"spec_run_agent_error_event",
+					logging.F("workspace", workspaceRel),
+					logging.F("agent", agentID),
+					logging.F("event_count", eventCount),
+					logging.F("done_seen", doneSeen),
+					logging.F("err", ev.Err),
+				)
 				return "", ev.Err
 			}
+			c.logDebug(
+				"spec_run_agent_error_event",
+				logging.F("workspace", workspaceRel),
+				logging.F("agent", agentID),
+				logging.F("event_count", eventCount),
+				logging.F("done_seen", doneSeen),
+				logging.F("err", "session failed"),
+			)
 			return "", fmt.Errorf("session failed")
 		}
 	}
 	if final == "" {
-		return "", fmt.Errorf("session returned empty final content")
+		err := fmt.Errorf("session returned empty final content")
+		c.logDebug(
+			"spec_run_agent_empty_final",
+			logging.F("workspace", workspaceRel),
+			logging.F("agent", agentID),
+			logging.F("event_count", eventCount),
+			logging.F("done_seen", doneSeen),
+		)
+		return "", err
 	}
+	c.logDebug(
+		"spec_run_agent_done",
+		logging.F("workspace", workspaceRel),
+		logging.F("agent", agentID),
+		logging.F("event_count", eventCount),
+		logging.F("done_seen", doneSeen),
+		logging.F("final_len", len(final)),
+	)
 	return final, nil
 }
 
@@ -1132,19 +1504,49 @@ func (c *Controller) runClarification(
 	previousSummary string,
 	feedback string,
 ) (string, error) {
+	c.logDebug(
+		"spec_clarification_run_start",
+		logging.F("workspace", workspaceRel),
+		logging.F("initial_prompt_len", len(strings.TrimSpace(initialPrompt))),
+		logging.F("previous_summary_len", len(strings.TrimSpace(previousSummary))),
+		logging.F("feedback_len", len(strings.TrimSpace(feedback))),
+	)
 	prompt := buildClarificationPrompt(initialPrompt, previousSummary, feedback)
 	final, err := c.runAgent(ctx, nil, workspaceRel, agents.AgentOrchestrator, prompt, nil, nil, nil, true)
 	if err == nil {
+		c.logDebug(
+			"spec_clarification_run_done",
+			logging.F("workspace", workspaceRel),
+			logging.F("source", "model"),
+			logging.F("final_len", len(strings.TrimSpace(final))),
+		)
 		return final, nil
 	}
 	if !isDelegationDisabledErr(err) {
 		if !isClarificationDisallowedToolErr(err) {
+			c.logDebug(
+				"spec_clarification_run_error",
+				logging.F("workspace", workspaceRel),
+				logging.F("err", err),
+			)
 			return "", err
 		}
 		c.emitStatus(out, PhaseClarification, "", "orchestrator emitted disallowed tool_call during clarification; using deterministic clarification fallback")
+		c.logDebug(
+			"spec_clarification_run_fallback",
+			logging.F("workspace", workspaceRel),
+			logging.F("reason", "disallowed_tool_call"),
+			logging.F("err", err),
+		)
 		return synthesizeClarification(initialPrompt, previousSummary, feedback), nil
 	}
 	c.emitStatus(out, PhaseClarification, "", "orchestrator attempted forbidden delegation; using deterministic clarification fallback")
+	c.logDebug(
+		"spec_clarification_run_fallback",
+		logging.F("workspace", workspaceRel),
+		logging.F("reason", "delegation_disabled"),
+		logging.F("err", err),
+	)
 	return synthesizeClarification(initialPrompt, previousSummary, feedback), nil
 }
 
@@ -1188,6 +1590,200 @@ func compactForStatus(s string) string {
 		return out[:1200] + "\n..."
 	}
 	return out
+}
+
+func boundedClarifiedSummary(s string) string {
+	return compactTaskReference(s, 5000, 1200)
+}
+
+func compactTaskReference(content string, head, tail int) string {
+	content = strings.TrimSpace(strings.ReplaceAll(content, "\r\n", "\n"))
+	if content == "" {
+		return content
+	}
+	if head <= 0 {
+		head = 3000
+	}
+	if tail < 0 {
+		tail = 0
+	}
+	if len(content) <= head+tail+64 {
+		return content
+	}
+	if tail == 0 {
+		return strings.TrimSpace(content[:head]) + "\n...[truncated]"
+	}
+	if head > len(content) {
+		head = len(content)
+	}
+	if tail > len(content)-head {
+		tail = len(content) - head
+	}
+	return strings.TrimSpace(content[:head]) + "\n...[truncated]...\n" + strings.TrimSpace(content[len(content)-tail:])
+}
+
+var retryAfterSecondsPattern = regexp.MustCompile(`(?i)try again in\s+([0-9]+(?:\.[0-9]+)?)s`)
+
+func isTransientWorkflowFailure(message string) bool {
+	msg := strings.ToLower(strings.TrimSpace(message))
+	if msg == "" {
+		return false
+	}
+	for _, marker := range []string{
+		"rate_limit_exceeded",
+		"rate limit",
+		"timeout",
+		"context deadline exceeded",
+		"context canceled",
+		"stream ended without content",
+		"all model targets failed",
+		"connection refused",
+		"connection reset",
+		"connection closed",
+		"broken pipe",
+		"no such host",
+		"network is unreachable",
+		"temporary network",
+		"tls handshake timeout",
+		"i/o timeout",
+		"dial tcp",
+		"eof",
+		"bad gateway",
+		"service unavailable",
+		"gateway timeout",
+		" 502",
+		" 503",
+		" 504",
+	} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func transientTaskRetryDelay(err error) time.Duration {
+	if err == nil {
+		return 0
+	}
+	msg := strings.ToLower(strings.TrimSpace(err.Error()))
+	if msg == "" {
+		return 0
+	}
+	if !isTransientWorkflowFailure(msg) {
+		return 0
+	}
+	if m := retryAfterSecondsPattern.FindStringSubmatch(msg); len(m) > 1 {
+		if sec, convErr := time.ParseDuration(strings.TrimSpace(m[1]) + "s"); convErr == nil {
+			if sec < 1500*time.Millisecond {
+				sec = 1500 * time.Millisecond
+			}
+			if sec > 8*time.Second {
+				sec = 8 * time.Second
+			}
+			return sec + 250*time.Millisecond
+		}
+	}
+	return 2 * time.Second
+}
+
+func detectWorkspaceBootstrapNeeds(workspaceRoot string) (bool, string) {
+	indicatorFiles := map[string]struct{}{
+		"package.json":        {},
+		"go.mod":              {},
+		"pyproject.toml":      {},
+		"requirements.txt":    {},
+		"pipfile":             {},
+		"cargo.toml":          {},
+		"pom.xml":             {},
+		"build.gradle":        {},
+		"build.gradle.kts":    {},
+		"settings.gradle":     {},
+		"settings.gradle.kts": {},
+		"composer.json":       {},
+		"gemfile":             {},
+		"mix.exs":             {},
+	}
+	indicatorDirs := map[string]struct{}{
+		"src":    {},
+		"app":    {},
+		"cmd":    {},
+		"server": {},
+		"client": {},
+		"lib":    {},
+	}
+	codeExt := map[string]struct{}{
+		".go": {}, ".js": {}, ".jsx": {}, ".ts": {}, ".tsx": {}, ".mjs": {}, ".cjs": {},
+		".py": {}, ".rs": {}, ".java": {}, ".kt": {}, ".cs": {}, ".swift": {}, ".cpp": {}, ".c": {},
+		".php": {}, ".rb": {}, ".scala": {}, ".svelte": {}, ".vue": {},
+	}
+	ignoredDirs := map[string]struct{}{
+		".autopilot": {}, ".git": {}, ".idea": {}, ".vscode": {},
+		"node_modules": {}, "vendor": {}, "dist": {}, "build": {}, "coverage": {},
+	}
+
+	const maxDepth = 2
+	evidence := make([]string, 0, 6)
+	seen := map[string]struct{}{}
+
+	addEvidence := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return
+		}
+		if _, ok := seen[v]; ok {
+			return
+		}
+		seen[v] = struct{}{}
+		evidence = append(evidence, v)
+	}
+
+	_ = filepath.WalkDir(workspaceRoot, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		rel, rerr := filepath.Rel(workspaceRoot, path)
+		if rerr != nil {
+			return nil
+		}
+		rel = filepath.ToSlash(rel)
+		if rel == "." {
+			return nil
+		}
+		depth := strings.Count(rel, "/")
+		nameLower := strings.ToLower(d.Name())
+		if d.IsDir() {
+			if _, skip := ignoredDirs[nameLower]; skip {
+				return filepath.SkipDir
+			}
+			if depth > maxDepth {
+				return filepath.SkipDir
+			}
+			if _, ok := indicatorDirs[nameLower]; ok {
+				addEvidence(rel + "/")
+			}
+			return nil
+		}
+		if depth > maxDepth || strings.HasPrefix(rel, ".autopilot/") {
+			return nil
+		}
+		if _, ok := indicatorFiles[nameLower]; ok {
+			addEvidence(rel)
+		}
+		if _, ok := codeExt[strings.ToLower(filepath.Ext(nameLower))]; ok {
+			addEvidence(rel)
+		}
+		return nil
+	})
+
+	if len(evidence) == 0 {
+		return true, "workspace appears uninitialized (no manifest/source indicators found in top-level scan)"
+	}
+	sort.Strings(evidence)
+	if len(evidence) > 5 {
+		evidence = evidence[:5]
+	}
+	return false, fmt.Sprintf("workspace appears initialized (detected: %s)", strings.Join(evidence, ", "))
 }
 
 func (c *Controller) loadFeatureStateLocked(workspaceRoot, wsRel string) (State, string, error) {

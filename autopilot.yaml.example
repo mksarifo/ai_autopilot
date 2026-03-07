@@ -1,89 +1,184 @@
+# Human-readable project label used in logs and UI surfaces.
 project_name: autopilot
+
+# Optional environment variables to export before startup.
 env: {}
+
 logging:
+  # Relative or absolute path to the log file.
   file: autopilot.log
+  # Log verbosity: debug, info, warn, or error.
   level: info
+  # Mirror log output to stderr in addition to the log file.
+  also_stderr: false
 
 models:
+  # Global fallback model chain used when an agent does not define its own model_chain.
   default_chain:
+    # Provider name registered in the runtime.
     - provider: openai
+      # Model identifier sent to that provider.
       model: gpt-4.1-mini
+      # Sampling temperature for this model target.
       temperature: 0.2
+    # Second fallback provider/model.
     - provider: gemini
       model: gemini-2.0-flash
       temperature: 0.2
+    # Third fallback provider/model.
     - provider: openrouter
       model: openai/gpt-4.1-mini
       temperature: 0.2
+    # Local fallback provider/model.
     - provider: ollama
       model: qwen3:8b
       temperature: 0.2
+
   providers:
     ollama:
+      # Base HTTP endpoint for the Ollama server.
       base_url: http://127.0.0.1:11434
+      # Default Ollama model when a chain entry omits model.
       default_model: qwen3:8b
+      # Request timeout for Ollama calls.
       timeout: 120s
+
     openai:
+      # Base HTTP endpoint for the OpenAI API.
       base_url: https://api.openai.com/v1
+      # Environment variable name containing the API key.
       api_key_env: OPENAI_API_KEY
+      # Default OpenAI model when a chain entry omits model.
       default_model: gpt-4.1-mini
+      # Request timeout for OpenAI calls.
       timeout: 120s
+
     openrouter:
+      # Base HTTP endpoint for the OpenRouter API.
       base_url: https://openrouter.ai/api/v1
+      # Environment variable name containing the API key.
       api_key_env: OPENROUTER_API_KEY
+      # Default OpenRouter model when a chain entry omits model.
       default_model: openai/gpt-4.1-mini
+      # Request timeout for OpenRouter calls.
       timeout: 120s
+
     gemini:
+      # Base HTTP endpoint for the Gemini API.
       base_url: https://generativelanguage.googleapis.com/v1beta
+      # Environment variable name containing the API key.
       api_key_env: GEMINI_API_KEY
+      # Default Gemini model when a chain entry omits model.
       default_model: gemini-2.0-flash
+      # Request timeout for Gemini calls.
       timeout: 120s
+
+    # Additional OpenAI-compatible providers keyed by provider name.
     openai_compatible:
       wavespeed:
+        # Base HTTP endpoint for this compatible provider.
         base_url: https://api.wavespeed.ai/v1
+        # Environment variable name containing the API key.
         api_key_env: WAVESPEED_API_KEY
+        # Default model for this compatible provider.
         default_model: gpt-4.1-mini
+        # Request timeout for this compatible provider.
         timeout: 120s
 
 runtime:
+  # Agent used when a session does not explicitly choose one.
   default_agent: orchestrator
+  # Default maximum reasoning/tool steps per session.
   default_max_steps: 8
+  # Default timeout per model step.
   default_step_timeout: 12s
+  # Time allowed for the first streamed token before failing over.
   first_token_timeout: 4s
+  # Consecutive provider failures allowed before skipping that provider.
   provider_strike_limit: 1
+  # Per-agent parallel worker cap for delegated work.
   agent_parallel_spawns:
+    # Editors may work on up to two non-conflicting tasks in parallel.
     editor: 2
+  # Hard cap on tool calls in a single session.
   max_tool_calls: 80
+  # Minimum delay between tool calls; zero disables throttling.
   tool_min_interval: 0s
+  # Tools that require explicit confirmation unless auto-approved by policy.
   sensitive_tools:
     - run_cmd
+  # Time allowed to wait for sensitive tool approval.
   tool_confirm_timeout: 90s
+  # Times the same delegate pattern may repeat before the runtime blocks it.
   max_repeat_delegations: 3
+  # Times the same tool error may repeat before the runtime blocks it.
   max_repeated_tool_errors: 4
+  # Maximum delegate depth from the root orchestrator session.
   max_delegate_depth: 2
+  # Time allowed to wait for patch approval.
   patch_confirm_timeout: 120s
 
+specflow:
+  # Spec workflow mode: interactive or autonomous.
+  default_execution_mode: autonomous
+  # Approval behavior: manual, escalation_only, or auto.
+  approval_policy: escalation_only
+  # Assumption behavior: ask_first or bounded_assumptions.
+  assumption_policy: bounded_assumptions
+  # Verification cadence: task_level, batch_level, or both.
+  verification_policy: both
+  # What to do when autonomy hits a blocker.
+  escalation_policy: stop_on_blocked
+  # Automatic repair attempts allowed per task.
+  max_task_retries: 3
+  # Maximum number of concurrent autonomous task workers.
+  swarm_width: 3
+
 tools:
+  # Timeout for rg_search before it aborts.
   rg_search_timeout: 10s
+  # Maximum lines returned by read_file.
   read_file_max_lines: 2000
+  # Maximum diff size accepted by apply_patch.
   apply_patch_max_diff_bytes: 2097152
+  # Timeout for run_cmd executions.
   run_cmd_timeout: 20s
+  # Allowed command prefixes for run_cmd.
   run_cmd_allowlist:
+    # Go test suite execution.
     - go test
+    # Go static analysis.
     - go vet
+    # Go formatting.
     - go fmt
+    # npm test entrypoint.
     - npm test
+    # npm run scripts.
     - npm run
+    # pnpm test entrypoint.
+    - pnpm test
+    # pnpm run scripts.
+    - pnpm run
+    # Rust test execution.
+    - cargo test
+    # Python pytest execution.
+    - pytest
+  # Maximum combined stdout/stderr lines returned by run_cmd.
   run_cmd_max_output_lines: 200
+  # Maximum directory depth rendered by project_tree.
   project_tree_max_depth: 6
+  # Maximum entries rendered by project_tree.
   project_tree_max_entries: 500
 
 tui:
+  # Maximum log lines retained in the TUI.
   max_log_lines: 1200
+  # Show raw protocol envelopes in the interface.
   show_raw_envelopes: false
 
 agents:
   orchestrator:
+    # Preferred models for the orchestrator role.
     model_chain:
       - provider: openai
         model: gpt-4.1-mini
@@ -94,17 +189,28 @@ agents:
       - provider: ollama
         model: qwen3:8b
         temperature: 0.2
+    # Tools the orchestrator may call directly.
     allowed_tools:
       - project_tree
       - rg_search
       - read_file
       - delegate_agent
-  planner:
+
+  architect:
+    # Preferred models for design and architecture work.
     model_chain:
+      - provider: openai
+        model: gpt-4.1-mini
+        temperature: 0.2
+      - provider: gemini
+        model: gemini-2.0-flash
+        temperature: 0.2
       - provider: ollama
         model: qwen3:8b
         temperature: 0.2
+
   editor:
+    # Preferred models for code editing and debugging work.
     model_chain:
       - provider: openai
         model: gpt-4.1-mini
@@ -115,8 +221,42 @@ agents:
       - provider: ollama
         model: qwen3:8b
         temperature: 0.2
-  runner:
+
+  reviewer:
+    # Preferred models for code review and quality analysis.
     model_chain:
       - provider: openrouter
         model: openai/gpt-4.1-mini
+        temperature: 0.2
+      - provider: openai
+        model: gpt-4.1-mini
+        temperature: 0.2
+      - provider: ollama
+        model: qwen3:8b
+        temperature: 0.2
+
+  security_analyst:
+    # Preferred models for threat modeling and security review.
+    model_chain:
+      - provider: openai
+        model: gpt-4.1-mini
+        temperature: 0.2
+      - provider: openrouter
+        model: openai/gpt-4.1-mini
+        temperature: 0.2
+      - provider: gemini
+        model: gemini-2.0-flash
+        temperature: 0.2
+
+  tester:
+    # Preferred models for verification, testing, and command execution.
+    model_chain:
+      - provider: openrouter
+        model: openai/gpt-4.1-mini
+        temperature: 0.2
+      - provider: ollama
+        model: qwen3:8b
+        temperature: 0.2
+      - provider: openai
+        model: gpt-4.1-mini
         temperature: 0.2

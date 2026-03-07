@@ -9,32 +9,174 @@ import (
 	"strings"
 )
 
+var (
+	requirementsSectionHeaderPattern     = regexp.MustCompile(`(?m)^###\s+Requirement\s*\d+(?:\s*:\s*.+)?\s*$`)
+	requirementsUserStoryPattern         = regexp.MustCompile(`(?mi)^\*\*User Story:\*\*`)
+	requirementsAcceptanceHeadingPattern = regexp.MustCompile(`(?mi)^####\s+Acceptance Criteria\s*$`)
+	requirementWhenPattern               = regexp.MustCompile(`(?mi)^\s*\d+\.\s*when\b`)
+	requirementIfPattern                 = regexp.MustCompile(`(?mi)^\s*\d+\.\s*if\b`)
+	alignmentTokenPattern                = regexp.MustCompile(`[a-z0-9][a-z0-9+.#/_-]{2,}`)
+)
+
 func validateRequirementsDocument(content string) error {
+	trimmed := strings.TrimSpace(content)
+	if len(trimmed) < 2200 {
+		return fmt.Errorf("requirements are too short; provide a more exhaustive specification (>=2200 chars)")
+	}
 	lower := strings.ToLower(content)
 	for _, h := range []string{"# requirements document", "## introduction", "## requirements"} {
 		if !strings.Contains(lower, h) {
 			return fmt.Errorf("requirements missing heading: %s", h)
 		}
 	}
-	if !strings.Contains(lower, "**user story:**") {
-		return fmt.Errorf("requirements missing user story entries")
+	sections := splitRequirementSections(content)
+	if len(sections) < 7 {
+		return fmt.Errorf("requirements must include at least 7 requirement sections")
 	}
-	if !strings.Contains(lower, "shall") {
-		return fmt.Errorf("requirements missing EARS-style SHALL criteria")
-	}
-	requirementCount := len(regexp.MustCompile(`(?m)^###\s+Requirement\s+\d+\s*$`).FindAllStringIndex(content, -1))
-	if requirementCount < 5 {
-		return fmt.Errorf("requirements must include at least 5 requirement sections")
-	}
-	storyCount := len(regexp.MustCompile(`(?mi)^\*\*User Story:\*\*`).FindAllStringIndex(content, -1))
-	if storyCount < requirementCount {
-		return fmt.Errorf("requirements must include one user story per requirement section")
-	}
-	shallCount := strings.Count(lower, " shall ")
-	if shallCount < requirementCount*2 {
-		return fmt.Errorf("requirements must include at least two SHALL criteria per requirement section")
+	for idx, section := range sections {
+		reqNo := idx + 1
+		storyCount := len(requirementsUserStoryPattern.FindAllStringIndex(section, -1))
+		if storyCount != 1 {
+			return fmt.Errorf("requirement %d must include exactly one user story", reqNo)
+		}
+		if !requirementsAcceptanceHeadingPattern.MatchString(section) {
+			return fmt.Errorf("requirement %d is missing '#### Acceptance Criteria' heading", reqNo)
+		}
+		sectionLower := strings.ToLower(section)
+		shallCount := strings.Count(sectionLower, " shall ")
+		if shallCount < 3 {
+			return fmt.Errorf("requirement %d must include at least 3 EARS SHALL criteria", reqNo)
+		}
+		if !requirementWhenPattern.MatchString(section) {
+			return fmt.Errorf("requirement %d must include at least one WHEN ... SHALL criterion", reqNo)
+		}
+		if !requirementIfPattern.MatchString(section) {
+			return fmt.Errorf("requirement %d must include at least one IF ... SHALL criterion", reqNo)
+		}
 	}
 	return nil
+}
+
+func validateRequirementsClarificationAlignment(content string, answers map[string]string) error {
+	if len(answers) == 0 {
+		return nil
+	}
+	lower := strings.ToLower(content)
+	for question, rawAnswer := range answers {
+		answer := strings.TrimSpace(rawAnswer)
+		if answer == "" || strings.EqualFold(answer, "(unanswered)") {
+			continue
+		}
+		answerLower := strings.ToLower(answer)
+		// Skip purely boolean confirmations that are too ambiguous to match.
+		if answerLower == "yes" || answerLower == "no" || answerLower == "n/a" {
+			continue
+		}
+		tokens := extractAlignmentTokens(answerLower)
+		if len(tokens) == 0 {
+			if len(answerLower) < 5 || !strings.Contains(lower, answerLower) {
+				return fmt.Errorf("requirements do not reflect clarification answer for %q: %q", strings.TrimSpace(question), answer)
+			}
+			continue
+		}
+		matched := false
+		for _, token := range tokens {
+			if strings.Contains(lower, token) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return fmt.Errorf("requirements do not reflect clarification answer for %q: %q", strings.TrimSpace(question), answer)
+		}
+	}
+	return nil
+}
+
+func validateFeedbackIncorporation(content, previousContent, feedback string) error {
+	feedback = strings.TrimSpace(feedback)
+	if feedback == "" {
+		return nil
+	}
+	nextNorm := normalizeComparableContent(content)
+	prevNorm := normalizeComparableContent(previousContent)
+	if prevNorm != "" && nextNorm == prevNorm {
+		return fmt.Errorf("document was not updated after review feedback")
+	}
+	tokens := extractFeedbackTokens(strings.ToLower(feedback))
+	if len(tokens) == 0 {
+		return nil
+	}
+	lower := strings.ToLower(content)
+	for _, token := range tokens {
+		if strings.Contains(lower, token) {
+			return nil
+		}
+	}
+	return fmt.Errorf("document does not appear to reflect review feedback")
+}
+
+func normalizeComparableContent(content string) string {
+	content = strings.ToLower(strings.TrimSpace(content))
+	if content == "" {
+		return ""
+	}
+	return strings.Join(strings.Fields(content), " ")
+}
+
+func extractFeedbackTokens(feedbackLower string) []string {
+	stop := map[string]struct{}{
+		"the": {}, "and": {}, "for": {}, "with": {}, "that": {}, "this": {}, "from": {}, "into": {}, "using": {},
+		"must": {}, "should": {}, "have": {}, "has": {}, "will": {}, "need": {}, "needs": {}, "only": {}, "mode": {},
+		"please": {}, "review": {}, "feedback": {}, "document": {}, "requirements": {}, "design": {}, "tasks": {},
+		"update": {}, "revise": {}, "rewrite": {}, "change": {}, "changes": {}, "file": {}, "section": {}, "sections": {},
+		"more": {}, "less": {}, "very": {}, "much": {}, "make": {}, "ensure": {},
+	}
+	raw := alignmentTokenPattern.FindAllString(feedbackLower, -1)
+	out := make([]string, 0, len(raw))
+	seen := map[string]struct{}{}
+	for _, token := range raw {
+		token = strings.TrimSpace(strings.ToLower(token))
+		if len(token) < 4 {
+			continue
+		}
+		if _, banned := stop[token]; banned {
+			continue
+		}
+		if _, ok := seen[token]; ok {
+			continue
+		}
+		seen[token] = struct{}{}
+		out = append(out, token)
+	}
+	return out
+}
+
+func extractAlignmentTokens(answerLower string) []string {
+	stop := map[string]struct{}{
+		"the": {}, "and": {}, "for": {}, "with": {}, "that": {}, "this": {}, "from": {}, "into": {}, "using": {},
+		"must": {}, "should": {}, "have": {}, "has": {}, "will": {}, "need": {}, "needs": {}, "only": {}, "mode": {},
+		"user": {}, "users": {}, "task": {}, "tasks": {}, "app": {}, "application": {}, "feature": {}, "project": {},
+		"local": {}, "storage": {},
+	}
+	raw := alignmentTokenPattern.FindAllString(answerLower, -1)
+	out := make([]string, 0, len(raw))
+	seen := map[string]struct{}{}
+	for _, token := range raw {
+		token = strings.TrimSpace(strings.ToLower(token))
+		if len(token) < 4 {
+			continue
+		}
+		if _, banned := stop[token]; banned {
+			continue
+		}
+		if _, ok := seen[token]; ok {
+			continue
+		}
+		seen[token] = struct{}{}
+		out = append(out, token)
+	}
+	return out
 }
 
 func validateDesignDocument(content string) error {
@@ -52,23 +194,62 @@ func validateDesignDocument(content string) error {
 			return fmt.Errorf("design missing section: %s", h)
 		}
 	}
-	if len(strings.TrimSpace(content)) < 1200 {
-		return fmt.Errorf("design is too short; provide a more exhaustive design (>=1200 chars)")
+	if len(strings.TrimSpace(content)) < 2600 {
+		return fmt.Errorf("design is too short; provide a more exhaustive design (>=2600 chars)")
 	}
 	for _, h := range required {
 		bodyLen := sectionBodyLength(content, h)
-		if bodyLen < 120 {
+		if bodyLen < 260 {
 			return fmt.Errorf("design section %s is too brief; expand implementation details", h)
+		}
+	}
+	overviewBody := strings.ToLower(sectionBody(content, "## overview"))
+	if !containsAnyToken(overviewBody, "goal", "non-goal", "assumption", "constraint") {
+		return fmt.Errorf("design overview must include goals, non-goals, assumptions, and constraints")
+	}
+	architectureBody := strings.ToLower(sectionBody(content, "## architecture"))
+	if !containsAnyToken(architectureBody, "boundary", "topology", "sequence", "flow") {
+		return fmt.Errorf("design architecture must describe boundaries/topology/flows")
+	}
+	componentsBody := sectionBody(content, "## components and interfaces")
+	if strings.Count(strings.ToLower(componentsBody), "interface") < 2 {
+		return fmt.Errorf("design components and interfaces section must detail explicit interfaces")
+	}
+	if len(regexp.MustCompile(`(?m)^###\s+`).FindAllStringIndex(componentsBody, -1)) < 3 {
+		return fmt.Errorf("design components and interfaces must include at least 3 component subsections")
+	}
+	dataModelsBody := strings.ToLower(sectionBody(content, "## data models"))
+	if !containsAnyToken(dataModelsBody, "field", "schema", "type", "constraint") {
+		return fmt.Errorf("design data models must include fields, types, and constraints")
+	}
+	errorBody := strings.ToLower(sectionBody(content, "## error handling"))
+	errorSignals := 0
+	for _, token := range []string{"retry", "timeout", "fallback", "validation", "failure", "backoff"} {
+		if strings.Contains(errorBody, token) {
+			errorSignals++
+		}
+	}
+	if errorSignals < 3 {
+		return fmt.Errorf("design error handling must cover retry/timeout/fallback/validation failure policies")
+	}
+	testingBody := strings.ToLower(sectionBody(content, "## testing strategy"))
+	for _, token := range []string{"unit", "integration", "e2e"} {
+		if !strings.Contains(testingBody, token) {
+			return fmt.Errorf("design testing strategy must include %s testing coverage", token)
 		}
 	}
 	return nil
 }
 
 func sectionBodyLength(content string, sectionHeadingLower string) int {
+	return len(sectionBody(content, sectionHeadingLower))
+}
+
+func sectionBody(content string, sectionHeadingLower string) string {
 	lower := strings.ToLower(content)
 	start := strings.Index(lower, sectionHeadingLower)
 	if start < 0 {
-		return 0
+		return ""
 	}
 	sectionStart := start + len(sectionHeadingLower)
 	next := strings.Index(lower[sectionStart:], "\n## ")
@@ -76,8 +257,27 @@ func sectionBodyLength(content string, sectionHeadingLower string) int {
 	if next >= 0 {
 		sectionEnd = sectionStart + next
 	}
-	body := strings.TrimSpace(content[sectionStart:sectionEnd])
-	return len(body)
+	return strings.TrimSpace(content[sectionStart:sectionEnd])
+}
+
+func splitRequirementSections(content string) []string {
+	indexes := requirementsSectionHeaderPattern.FindAllStringIndex(content, -1)
+	if len(indexes) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(indexes))
+	for i := range indexes {
+		start := indexes[i][0]
+		end := len(content)
+		if i+1 < len(indexes) {
+			end = indexes[i+1][0]
+		}
+		section := strings.TrimSpace(content[start:end])
+		if section != "" {
+			out = append(out, section)
+		}
+	}
+	return out
 }
 
 func ensureFileExists(path string) error {
@@ -104,7 +304,7 @@ const (
 
 func buildClarificationPrompt(initialPrompt string, previousSummary string, feedback string) string {
 	var b strings.Builder
-	b.WriteString("Clarify the feature request by asking focused clarification questions first. ")
+	b.WriteString("Enhance the feature request into an implementation-ready brief for the orchestrator. ")
 	b.WriteString("Return only a final envelope after clarification.\n")
 	b.WriteString("Do not call any tool. Do not delegate. Emit type=final only.\n\n")
 	b.WriteString("Original request:\n")
@@ -121,15 +321,17 @@ func buildClarificationPrompt(initialPrompt string, previousSummary string, feed
 		b.WriteString("\n")
 	}
 	b.WriteString("\nOutput format (exact headings):\n")
-	b.WriteString("1) Feature summary\n")
-	b.WriteString("2) Clarifying questions\n")
-	b.WriteString("3) Assumptions if unanswered\n")
-	b.WriteString("4) Draft acceptance criteria\n")
+	b.WriteString("1) Enhanced feature brief\n")
+	b.WriteString("2) Scope and boundaries\n")
+	b.WriteString("3) Technical assumptions and defaults\n")
+	b.WriteString("4) Acceptance drivers and quality gates\n")
+	b.WriteString("5) Risks and open decisions\n")
 	b.WriteString("\nRequirements:\n")
-	b.WriteString("- Ask 5-7 concrete questions that reduce implementation ambiguity.\n")
-	b.WriteString("- Questions must be based on the actual request context and constraints.\n")
-	b.WriteString("- Questions must be answerable by the user in short form.\n")
+	b.WriteString("- Do NOT ask the user questions.\n")
+	b.WriteString("- Infer sensible defaults and make assumptions explicit.\n")
+	b.WriteString("- Incorporate prior clarification draft and user feedback when provided.\n")
 	b.WriteString("- Keep all content specific to the requested feature.\n")
+	b.WriteString("- Write the brief so the orchestrator can directly produce exhaustive requirements.\n")
 	return b.String()
 }
 
@@ -144,33 +346,31 @@ func synthesizeClarification(initialPrompt, previousSummary, feedback string) st
 	}
 
 	var b strings.Builder
-	b.WriteString("Feature summary:\n")
+	b.WriteString("Enhanced feature brief:\n")
 	b.WriteString("- ")
 	b.WriteString(summary)
-	b.WriteString("\n\nClarifying questions:\n")
-	for _, q := range buildFallbackClarificationQuestions(summary, feedback) {
-		b.WriteString("- ")
-		b.WriteString(q)
-		b.WriteString("\n")
-	}
-	b.WriteString("\nAssumptions if unanswered:\n")
+	b.WriteString("\n\nScope and boundaries:\n")
+	b.WriteString("- Define explicit v1 scope boundaries around the requested feature.\n")
+	b.WriteString("- Defer optional enhancements unless explicitly required.\n")
+	b.WriteString("\nTechnical assumptions and defaults:\n")
 	b.WriteString("- Work should be scoped to the current workspace.\n")
 	b.WriteString("- Existing project conventions and safety rules should be preserved.\n")
+	b.WriteString("- Use conservative defaults for architecture, storage, and testing when unspecified.\n")
 	if previousSummary != "" {
 		b.WriteString("- Previous clarification context should be treated as baseline unless superseded by new feedback.\n")
 	}
-	b.WriteString("\nDraft acceptance criteria:\n")
+	b.WriteString("\nAcceptance drivers and quality gates:\n")
 	b.WriteString("- WHEN a core user action is triggered THEN the app SHALL respond within the documented UX flow.\n")
 	b.WriteString("- IF invalid input is provided THEN the app SHALL show validation feedback without crashing.\n")
 	b.WriteString("- WHEN state changes THEN the app SHALL persist data according to chosen storage strategy.\n")
-	b.WriteString("\nOpen points:\n")
+	b.WriteString("- WHEN implementation is complete THEN automated tests SHALL cover the critical user flows.\n")
+	b.WriteString("\nRisks and open decisions:\n")
 	if feedback != "" {
 		b.WriteString("- Confirm this feedback is correctly interpreted in the next draft: ")
 		b.WriteString(feedback)
 		b.WriteString("\n")
 	}
-	b.WriteString("- Confirm exact scope boundaries (MVP vs extended behavior).\n")
-	b.WriteString("- Confirm acceptance criteria and completion signals for implementation.\n")
+	b.WriteString("- Document unresolved choices and default assumptions to minimize planning ambiguity.\n")
 	return b.String()
 }
 
@@ -588,7 +788,20 @@ func sanitizeDocPath(path string) string {
 	return strings.TrimPrefix(path, "./")
 }
 
-func buildRequirementsPrompt(docPath string, clarified string, feedback string) string {
+func appendDocGenerationProtocol(b *strings.Builder, docPath string) {
+	b.WriteString("Execution protocol (MANDATORY):\n")
+	b.WriteString("- Return only JSON envelopes (no plain text, no markdown code fences).\n")
+	b.WriteString("- One envelope per assistant reply; this workflow is multi-turn (tool_call turn, then final turn).\n")
+	b.WriteString("- Optional first step: one read_file call to inspect existing content/context.\n")
+	b.WriteString("- Required step: one write_file call for ")
+	b.WriteString(docPath)
+	b.WriteString(" with FULL document content in args.content.\n")
+	b.WriteString("- Do not emit final before write_file succeeds.\n")
+	b.WriteString("- After successful write_file, emit exactly one final envelope.\n")
+	b.WriteString("- Never output meta/protocol chatter like \"Invalid input\", \"Understood\", or \"Protocol violation\".\n")
+}
+
+func buildRequirementsPrompt(docPath string, clarified string, clarificationQuestions []string, clarificationAnswers map[string]string, feedback string) string {
 	docPath = sanitizeDocPath(docPath)
 	specDir := sanitizeDocPath(filepath.Dir(docPath))
 	var b strings.Builder
@@ -607,33 +820,98 @@ func buildRequirementsPrompt(docPath string, clarified string, feedback string) 
 	b.WriteString(" with create_dirs=true and overwrite=true.\n")
 	b.WriteString("Use args as a JSON object, not args.json wrapper text. Example:\n")
 	b.WriteString(`{"type":"tool_call","id":"call_1","name":"write_file","args":{"path":"` + docPath + `","content":"...","create_dirs":true,"overwrite":true}}` + "\n")
+	appendDocGenerationProtocol(&b, docPath)
 	b.WriteString("Do not ask questions first; produce an initial complete draft now.\n")
 	if strings.TrimSpace(feedback) != "" {
-		b.WriteString("This is a revision. Apply user feedback and rewrite the whole file.\n")
+		b.WriteString("This is a revision. First read the existing requirements file with read_file, then rewrite the whole file.\n")
+		b.WriteString("You MUST materially update the document to address every feedback point; unchanged rewrites are invalid.\n")
 	}
 	b.WriteString("Exhaustiveness requirements:\n")
-	b.WriteString("- Include at least 5 requirement sections.\n")
-	b.WriteString("- Each requirement must include exactly one user story and at least 2 EARS criteria.\n")
-	b.WriteString("- Cover functional behavior, edge cases, validation, failure modes, and non-functional constraints.\n")
+	b.WriteString("- Include at least 7 requirement sections.\n")
+	b.WriteString("- Each requirement must include exactly one user story.\n")
+	b.WriteString("- Each requirement must include 3-5 EARS criteria with SHALL, including at least one WHEN and one IF criterion.\n")
+	b.WriteString("- Cover functional behavior, edge cases, validation, failure modes, non-functional constraints, and observability.\n")
+	b.WriteString("- Make acceptance criteria testable and implementation-directive (avoid broad language).\n")
+	b.WriteString("- Target document length: >=2200 characters.\n")
 	b.WriteString("\nStructure requirements.md exactly like:\n")
 	b.WriteString("# Requirements Document\n\n")
 	b.WriteString("## Introduction\n\n")
-	b.WriteString("Brief feature summary.\n\n")
+	b.WriteString("Feature summary and explicit scope boundaries.\n\n")
 	b.WriteString("## Requirements\n\n")
-	b.WriteString("### Requirement 1\n\n")
+	b.WriteString("### Requirement 1: <short title>\n\n")
 	b.WriteString("**User Story:** As a [role], I want [feature], so that [benefit]\n\n")
 	b.WriteString("#### Acceptance Criteria\n\n")
 	b.WriteString("1. WHEN [event] THEN [system] SHALL [response]\n")
 	b.WriteString("2. IF [precondition] THEN [system] SHALL [response]\n\n")
-	b.WriteString("Use EARS format for all acceptance criteria and include edge cases.\n")
-	b.WriteString("\nFeature clarification:\n")
-	b.WriteString(strings.TrimSpace(clarified))
+	b.WriteString("3. WHEN [error condition] THEN [system] SHALL [recovery/diagnostic behavior]\n\n")
+	b.WriteString("Use EARS format for all acceptance criteria and include edge cases, failure modes, and non-functional constraints.\n")
+	b.WriteString("\nEnhanced clarification context to incorporate:\n")
+	b.WriteString(formatClarificationDecisionLog(clarified, clarificationQuestions, clarificationAnswers))
 	if strings.TrimSpace(feedback) != "" {
 		b.WriteString("\n\nUser feedback to incorporate:\n")
 		b.WriteString(strings.TrimSpace(feedback))
 	}
 	b.WriteString("\n\nAfter successful write_file, return final envelope summarizing completion.")
 	return b.String()
+}
+
+func formatClarificationDecisionLog(clarified string, questions []string, answers map[string]string) string {
+	var b strings.Builder
+	clarified = strings.TrimSpace(clarified)
+	if clarified == "" {
+		b.WriteString("- Clarified summary: (none provided)\n")
+	} else {
+		b.WriteString("- Clarified summary:\n")
+		for _, line := range strings.Split(clarified, "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			b.WriteString("  - ")
+			b.WriteString(line)
+			b.WriteString("\n")
+		}
+	}
+	ordered := make([]string, 0, len(questions))
+	seen := map[string]struct{}{}
+	for _, q := range questions {
+		q = strings.TrimSpace(q)
+		if q == "" {
+			continue
+		}
+		key := strings.ToLower(q)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		ordered = append(ordered, q)
+	}
+	for q := range answers {
+		q = strings.TrimSpace(q)
+		if q == "" {
+			continue
+		}
+		key := strings.ToLower(q)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		ordered = append(ordered, q)
+	}
+	if len(ordered) == 0 {
+		b.WriteString("- Clarification Q/A log: (none captured)\n")
+		return strings.TrimRight(b.String(), "\n")
+	}
+	b.WriteString("- Clarification Q/A log:\n")
+	for idx, q := range ordered {
+		ans := strings.TrimSpace(answers[q])
+		if ans == "" {
+			ans = "(unanswered)"
+		}
+		b.WriteString(fmt.Sprintf("  - Q%d: %s\n", idx+1, q))
+		b.WriteString(fmt.Sprintf("    - A%d: %s\n", idx+1, ans))
+	}
+	return strings.TrimRight(b.String(), "\n")
 }
 
 func buildDesignPrompt(requirementsPath, designPath string, feedback string) string {
@@ -658,16 +936,23 @@ func buildDesignPrompt(requirementsPath, designPath string, feedback string) str
 	b.WriteString(" using write_file with create_dirs=true and overwrite=true.\n")
 	b.WriteString("Use args as a JSON object, not args.json wrapper text. Example:\n")
 	b.WriteString(`{"type":"tool_call","id":"call_1","name":"write_file","args":{"path":"` + designPath + `","content":"...","create_dirs":true,"overwrite":true}}` + "\n")
+	appendDocGenerationProtocol(&b, designPath)
 	if strings.TrimSpace(feedback) != "" {
 		b.WriteString("This is a revision; incorporate user feedback into the design.\n")
+		b.WriteString("First read the existing design file with read_file, then rewrite it with concrete feedback-driven updates.\n")
+		b.WriteString("You MUST materially update the document to address every feedback point; unchanged rewrites are invalid.\n")
 	}
 	b.WriteString("Design document MUST include these sections exactly:\n")
 	b.WriteString("## Overview\n## Architecture\n## Components and Interfaces\n## Data Models\n## Error Handling\n## Testing Strategy\n")
 	b.WriteString("Exhaustiveness requirements:\n")
-	b.WriteString("- Provide concrete component boundaries, interfaces, and data contracts.\n")
 	b.WriteString("- For each section, include implementation-level details, tradeoffs, and failure handling.\n")
-	b.WriteString("- Include test strategy by layer (unit/integration/e2e) with key scenarios.\n")
-	b.WriteString("- Keep the document detailed (target >=1200 chars).\n")
+	b.WriteString("- Overview must include goals, non-goals, assumptions, and constraints.\n")
+	b.WriteString("- Architecture must define runtime topology, module boundaries, and critical request/data flows.\n")
+	b.WriteString("- Components and Interfaces must include at least 3 component subsections (### headings) with concrete interfaces.\n")
+	b.WriteString("- Data Models must define fields, types, constraints, and persistence mapping.\n")
+	b.WriteString("- Error Handling must include retry/timeout/fallback/validation strategy.\n")
+	b.WriteString("- Testing Strategy must cover unit, integration, and e2e with key scenarios and pass/fail gates.\n")
+	b.WriteString("- Keep the document highly detailed (target >=2600 chars).\n")
 	b.WriteString("Use repository-local research via project_tree/rg_search/read_file where needed and include rationale for decisions.\n")
 	if strings.TrimSpace(feedback) != "" {
 		b.WriteString("\nUser feedback to incorporate:\n")
@@ -678,7 +963,7 @@ func buildDesignPrompt(requirementsPath, designPath string, feedback string) str
 	return b.String()
 }
 
-func buildTasksPrompt(requirementsPath, designPath, tasksPath string, feedback string) string {
+func buildTasksPrompt(requirementsPath, designPath, tasksPath string, feedback string, requireBootstrap bool, bootstrapSummary string) string {
 	requirementsPath = sanitizeDocPath(requirementsPath)
 	designPath = sanitizeDocPath(designPath)
 	tasksPath = sanitizeDocPath(tasksPath)
@@ -703,21 +988,36 @@ func buildTasksPrompt(requirementsPath, designPath, tasksPath string, feedback s
 	b.WriteString(" using write_file with create_dirs=true and overwrite=true.\n")
 	b.WriteString("Use args as a JSON object, not args.json wrapper text. Example:\n")
 	b.WriteString(`{"type":"tool_call","id":"call_1","name":"write_file","args":{"path":"` + tasksPath + `","content":"...","create_dirs":true,"overwrite":true}}` + "\n")
+	appendDocGenerationProtocol(&b, tasksPath)
 	if strings.TrimSpace(feedback) != "" {
 		b.WriteString("This is a revision; incorporate user feedback into tasks.\n")
+		b.WriteString("First read the existing tasks file with read_file, then rewrite it with concrete feedback-driven updates.\n")
+		b.WriteString("You MUST materially update the document to address every feedback point; unchanged rewrites are invalid.\n")
 	}
 	b.WriteString("Tasks rules:\n")
+	b.WriteString("- Document must start with: # Implementation Plan\n")
 	b.WriteString("- Numbered checkbox list with max 2 hierarchy levels\n")
 	b.WriteString("- Only coding tasks (write/modify/test code)\n")
+	if strings.TrimSpace(bootstrapSummary) != "" {
+		b.WriteString("- Workspace bootstrap assessment: ")
+		b.WriteString(strings.TrimSpace(bootstrapSummary))
+		b.WriteString("\n")
+	}
+	if requireBootstrap {
+		b.WriteString("- Workspace appears uninitialized: include explicit setup/scaffolding tasks first.\n")
+		b.WriteString("- The first top-level task MUST initialize/scaffold the project and baseline structure.\n")
+		b.WriteString("- Include dependency installation/setup tasks (tooling/scripts/config) before feature tasks.\n")
+	}
 	b.WriteString("- Each task must include requirements references\n")
 	b.WriteString("- Each task must include implementation detail bullets\n")
-	b.WriteString("- Provide an exhaustive breakdown (at least 10 tasks)\n")
+	b.WriteString("- Provide an exhaustive breakdown (at least 12 tasks)\n")
+	b.WriteString("- Include both top-level tasks and subtasks (e.g., 1 and 1.1)\n")
 	b.WriteString("- Mark independent tasks with [parallel:<group>] (or [p:<group>]) so runtime can execute them concurrently\n")
 	b.WriteString("- Use format:\n")
 	b.WriteString("  - [ ] 1. Task title [parallel:foundation]\n")
 	b.WriteString("  - [ ] 1.1 Subtask title [parallel:foundation]\n")
 	b.WriteString("    - Implementation detail bullet\n")
-	b.WriteString("    - _Requirements: 1.1, 2.3_\n")
+	b.WriteString("    - _Requirements: 1, 2_\n")
 	if strings.TrimSpace(feedback) != "" {
 		b.WriteString("\nUser feedback to incorporate:\n")
 		b.WriteString(strings.TrimSpace(feedback))
@@ -727,7 +1027,7 @@ func buildTasksPrompt(requirementsPath, designPath, tasksPath string, feedback s
 	return b.String()
 }
 
-func buildTaskExecutionPrompt(requirementsPath, designPath, tasksPath string, task taskItem, attempt int, lastErr error) string {
+func buildTaskExecutionPrompt(requirementsPath, requirementsContent, designPath, designContent, tasksPath string, task taskItem, attempt int, lastErr error) string {
 	requirementsPath = sanitizeDocPath(requirementsPath)
 	designPath = sanitizeDocPath(designPath)
 	tasksPath = sanitizeDocPath(tasksPath)
@@ -756,6 +1056,18 @@ func buildTaskExecutionPrompt(requirementsPath, designPath, tasksPath string, ta
 	b.WriteString("\n- ")
 	b.WriteString(tasksPath)
 	b.WriteString("\n")
+	b.WriteString("\nAuthoritative requirements reference (current ")
+	b.WriteString(requirementsPath)
+	b.WriteString("):\n")
+	b.WriteString("<<<REQUIREMENTS\n")
+	b.WriteString(strings.TrimSpace(requirementsContent))
+	b.WriteString("\nREQUIREMENTS>>>\n")
+	b.WriteString("\nAuthoritative design reference (current ")
+	b.WriteString(designPath)
+	b.WriteString("):\n")
+	b.WriteString("<<<DESIGN\n")
+	b.WriteString(strings.TrimSpace(designContent))
+	b.WriteString("\nDESIGN>>>\n")
 	if attempt > 1 {
 		b.WriteString(fmt.Sprintf("Retry attempt: %d.\n", attempt))
 		if lastErr != nil {
@@ -765,11 +1077,17 @@ func buildTaskExecutionPrompt(requirementsPath, designPath, tasksPath string, ta
 		}
 	}
 	b.WriteString("Execution rules:\n")
+	b.WriteString("- Treat the embedded requirements and design references above as mandatory implementation constraints.\n")
+	b.WriteString("- Allowed tool names are exactly: read_file, project_tree, rg_search, write_file, apply_patch.\n")
+	b.WriteString("- Tool call envelopes must use exact tool names only; never include prose in tool name or args keys.\n")
 	b.WriteString("- Implement code changes for this task only.\n")
 	b.WriteString("- Do not edit tasks.md status markers.\n")
 	b.WriteString("- Never write to .autopilot/specs/ documents during task execution.\n")
+	b.WriteString("- If using rg_search, always provide a non-empty literal pattern.\n")
 	b.WriteString("- Avoid repeating the same failing tool call.\n")
-	b.WriteString("- If write_file reports existing file conflict, use apply_patch or overwrite=true explicitly.\n")
+	b.WriteString("- Prefer write_file with overwrite=true for full-file updates.\n")
+	b.WriteString("- Use apply_patch only with a valid unified diff that includes file headers and hunks.\n")
+	b.WriteString("- If write_file reports existing file conflict, use overwrite=true or switch to a valid apply_patch diff.\n")
 	b.WriteString("- After successful writes/tests, return final immediately.\n")
 	b.WriteString("- Keep the run concise (target <=8 tool calls).\n")
 	b.WriteString("Use tools as needed; after completing the task return final envelope summarizing completed code changes and tests.")

@@ -49,7 +49,44 @@ func normalizeToolName(name string) string {
 	if canonical, ok := toolNameAliases[name]; ok {
 		return canonical
 	}
+	if token := leadingToolToken(name); token != "" && token != name {
+		if canonical, ok := toolNameAliases[token]; ok {
+			return canonical
+		}
+		return token
+	}
 	return name
+}
+
+func leadingToolToken(name string) string {
+	name = strings.TrimSpace(strings.ToLower(name))
+	if name == "" {
+		return ""
+	}
+	start := -1
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c >= 'a' && c <= 'z') || c == '_' {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		return ""
+	}
+	end := start
+	for end < len(name) {
+		c := name[end]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' {
+			end++
+			continue
+		}
+		break
+	}
+	if end <= start {
+		return ""
+	}
+	return name[start:end]
 }
 
 func formatToolList(names []string) string {
@@ -146,6 +183,7 @@ func requiresWriteTools(prompt string, history []models.Message) bool {
 func containsWriteKeyword(lowerPrompt string) bool {
 	keywords := []string{
 		"write file",
+		"write_file",
 		"create file",
 		"create a file",
 		"build app",
@@ -158,6 +196,7 @@ func containsWriteKeyword(lowerPrompt string) bool {
 		"edit file",
 		"update file",
 		"apply patch",
+		"apply_patch",
 		"hello world app",
 		"hello workd app",
 	}

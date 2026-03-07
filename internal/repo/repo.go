@@ -18,7 +18,8 @@ type Root struct {
 }
 
 // DetectRoot finds the repository root by walking up from startPath.
-// A directory containing either a .git directory or go.mod file is treated as the root.
+// Git roots are preferred over nested go.mod files. A go.mod file is used only
+// when no Git root exists in an ancestor directory.
 func DetectRoot(startPath string) (Root, error) {
 	resolved, err := filepath.Abs(startPath)
 	if err != nil {
@@ -33,22 +34,38 @@ func DetectRoot(startPath string) (Root, error) {
 		resolved = filepath.Dir(resolved)
 	}
 
+	var nearestGitRoot string
+	var nearestGoModRoot string
 	for {
-		if isRepoRoot(resolved) {
-			return Root{Path: resolved}, nil
+		if nearestGitRoot == "" && isGitRoot(resolved) {
+			nearestGitRoot = resolved
+		}
+		if nearestGoModRoot == "" && isGoModRoot(resolved) {
+			nearestGoModRoot = resolved
 		}
 		parent := filepath.Dir(resolved)
 		if parent == resolved {
-			return Root{}, errors.New("repository root not found")
+			break
 		}
 		resolved = parent
 	}
+	if nearestGitRoot != "" {
+		return Root{Path: nearestGitRoot}, nil
+	}
+	if nearestGoModRoot != "" {
+		return Root{Path: nearestGoModRoot}, nil
+	}
+	return Root{}, errors.New("repository root not found")
 }
 
-func isRepoRoot(dir string) bool {
-	if st, err := os.Stat(filepath.Join(dir, ".git")); err == nil && st.IsDir() {
+func isGitRoot(dir string) bool {
+	if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
 		return true
 	}
+	return false
+}
+
+func isGoModRoot(dir string) bool {
 	if st, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil && !st.IsDir() {
 		return true
 	}

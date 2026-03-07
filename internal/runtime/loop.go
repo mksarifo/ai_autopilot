@@ -44,7 +44,7 @@ func (r *Runtime) runAgentLoop(ctx context.Context, p loopParams, events chan<- 
 	messages = append(messages, models.Message{Role: models.RoleSystem, Content: spec.SystemPrompt})
 	messages = append(messages, models.Message{
 		Role:    models.RoleSystem,
-		Content: buildToolGuardrailPrompt(spec.AllowedTools),
+		Content: r.toolGuardrailPrompt(p.AgentID, spec.AllowedTools),
 	})
 	messages = append(messages, p.History...)
 	messages = append(messages, models.Message{Role: models.RoleUser, Content: p.Prompt})
@@ -179,7 +179,7 @@ func (r *Runtime) runAgentLoop(ctx context.Context, p loopParams, events chan<- 
 			return loopResult{}, errorf(ErrorCodeModelContent, "run_loop", "model returned no content for agent %s", p.AgentID)
 		}
 
-		env, err := parseEnvelope(buf)
+		env, recovered, err := parseEnvelopeWithRecovery(buf)
 		if err != nil {
 			rawText := strings.TrimSpace(string(buf))
 			if rawText != "" {
@@ -222,6 +222,20 @@ func (r *Runtime) runAgentLoop(ctx context.Context, p loopParams, events chan<- 
 			r.recordModelStrike(p.State, selection.Provider, selection.Model, "protocol-invalid envelope", p.AgentID, events)
 			return loopResult{}, wrap(ErrorCodeModelProtocol, "run_loop", err)
 		}
+		if recovered {
+			r.logDebug(
+				"protocol_recovery",
+				logging.F("agent", p.AgentID),
+				logging.F("provider", selection.Provider),
+				logging.F("model", selection.Model),
+				logging.F("raw_len", len(buf)),
+			)
+			events <- Event{
+				Type:    EventTypeStatus,
+				AgentID: p.AgentID,
+				Message: "normalized envelope from noisy model output",
+			}
+		}
 		r.recordModelSuccess(p.State, p.AgentID, selection.Provider, selection.Model)
 		events <- Event{Type: EventTypeEnvelope, AgentID: p.AgentID, Envelope: env}
 
@@ -240,6 +254,31 @@ func (r *Runtime) runAgentLoop(ctx context.Context, p loopParams, events chan<- 
 		}
 
 		if env.Final != nil {
+			if strings.TrimSpace(env.Final.Content) == "" {
+				if madeWriteToolCall {
+					env.Final.Content = "Completed requested changes."
+					events <- Event{
+						Type:    EventTypeStatus,
+						AgentID: p.AgentID,
+						Message: "model returned empty final content; synthesized completion summary",
+					}
+				} else if step+1 < maxSteps {
+					events <- Event{
+						Type:    EventTypeStatus,
+						AgentID: p.AgentID,
+						Message: "model returned empty final content; requesting retry",
+					}
+					messages = append(messages, models.Message{Role: models.RoleAssistant, Content: string(env.Raw)})
+					messages = append(messages, models.Message{
+						Role: models.RoleUser,
+						Content: "Final envelope content must be non-empty. " +
+							"Return a final envelope with a concise non-empty content summary, or return a tool_call if more work is needed.",
+					})
+					continue
+				} else {
+					return loopResult{}, errorf(ErrorCodeModelProtocol, "run_loop", "final envelope must contain content")
+				}
+			}
 			if writeIntent && !madeWriteToolCall {
 				if !nudgedForWrite && step+1 < maxSteps {
 					nudgedForWrite = true
@@ -394,9 +433,12 @@ func (r *Runtime) runAgentLoop(ctx context.Context, p loopParams, events chan<- 
 		if err != nil {
 			return loopResult{}, wrapf(ErrorCodeInternalEncoding, "run_loop", err, "encode tool_result")
 		}
-		parsedToolResult, err := parseEnvelope(encodedToolResult)
-		if err != nil {
-			return loopResult{}, wrapf(ErrorCodeInternalInvariant, "run_loop", err, "internal tool_result invalid")
+		if toolResultEnv == nil || toolResultEnv.Result == nil {
+			return loopResult{}, errorf(ErrorCodeInternalInvariant, "run_loop", "internal tool_result envelope missing result payload")
+		}
+		parsedToolResult := &ParsedEnvelope{
+			Raw:        append(json.RawMessage(nil), encodedToolResult...),
+			ToolResult: toolResultEnv,
 		}
 		events <- Event{Type: EventTypeEnvelope, AgentID: p.AgentID, Envelope: parsedToolResult}
 		if env.ToolCall.Name == "delegate_agent" {

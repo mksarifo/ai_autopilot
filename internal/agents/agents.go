@@ -3,10 +3,12 @@ package agents
 import "time"
 
 const (
-	AgentOrchestrator = "orchestrator"
-	AgentPlanner      = "planner"
-	AgentEditor       = "editor"
-	AgentRunner       = "runner"
+	AgentOrchestrator    = "orchestrator"
+	AgentArchitect       = "architect"
+	AgentEditor          = "editor"
+	AgentReviewer        = "reviewer"
+	AgentSecurityAnalyst = "security_analyst"
+	AgentTester          = "tester"
 )
 
 const protocolPrompt = "You must reply with exactly one JSON object and nothing else. " +
@@ -45,19 +47,22 @@ func BuiltinSpecs() map[string]Spec {
 	return map[string]Spec{
 		AgentOrchestrator: {
 			ID: AgentOrchestrator,
-			SystemPrompt: "You are the orchestrator. Delegate file-editing tasks to the editor using delegate_agent. " +
-				//"Delegate planning tasks to the planner using delegate_agent. " +
+			SystemPrompt: "You are the mission orchestrator. You own planning, routing, assumptions, retries, and completion decisions. " +
+				"Delegate design work to the architect, code changes/debugging to the editor, verification commands to the tester, " +
+				"quality review to the reviewer, and security review to the security_analyst using delegate_agent. " +
 				"For delegate_agent, args must include both `agent_id` and `prompt`. " +
 				"For the same task, delegate at most once per target agent. " +
 				"After a successful delegate result, immediately return a final envelope and do not delegate the same prompt again. " +
-				"Do not call write_file or apply_patch directly. " + writePolicyPrompt + " " + protocolPrompt,
+				"Do not call write_file, apply_patch, or run_cmd directly. " + writePolicyPrompt + " " + protocolPrompt,
 			AllowedTools: []string{"project_tree", "rg_search", "read_file", "delegate_agent"},
-			MaxSteps:     10,
+			MaxSteps:     14,
 			StepTimeout:  90 * time.Second,
 		},
-		AgentPlanner: {
-			ID:           AgentPlanner,
-			SystemPrompt: "You are a planning specialist. " + protocolPrompt,
+		AgentArchitect: {
+			ID: AgentArchitect,
+			SystemPrompt: "You are the architecture specialist. Produce design documents, interface contracts, API decisions, " +
+				"and implementation constraints grounded in the repository context. " +
+				"Prefer precise, implementation-ready guidance over generic architecture prose. " + protocolPrompt,
 			AllowedTools: []string{"project_tree", "rg_search", "read_file", "write_file", "apply_patch"},
 			MaxSteps:     8,
 			StepTimeout:  90 * time.Second,
@@ -70,9 +75,27 @@ func BuiltinSpecs() map[string]Spec {
 			MaxSteps:     20,
 			StepTimeout:  60 * time.Second,
 		},
-		AgentRunner: {
-			ID:           AgentRunner,
-			SystemPrompt: "You are a command execution specialist. " + protocolPrompt,
+		AgentReviewer: {
+			ID: AgentReviewer,
+			SystemPrompt: "You are the quality reviewer. Review code changes for correctness, maintainability, " +
+				"clarity, testing adequacy, and best practices. You are read-only and must not propose writes through tools. " +
+				"Return concrete findings and a clear approve or reopen decision. " + protocolPrompt,
+			AllowedTools: []string{"project_tree", "rg_search", "read_file"},
+			MaxSteps:     10,
+			StepTimeout:  60 * time.Second,
+		},
+		AgentSecurityAnalyst: {
+			ID: AgentSecurityAnalyst,
+			SystemPrompt: "You are the security analyst. Perform threat modeling, vulnerability analysis, and security review. " +
+				"You are read-only and must not perform file writes or shell commands. Return concrete security findings and a clear approve or reopen decision. " + protocolPrompt,
+			AllowedTools: []string{"project_tree", "rg_search", "read_file"},
+			MaxSteps:     10,
+			StepTimeout:  60 * time.Second,
+		},
+		AgentTester: {
+			ID: AgentTester,
+			SystemPrompt: "You are the verification specialist. Run allowlisted commands, inspect output, and assess unit, integration, " +
+				"and coverage expectations for the current task. You may execute run_cmd but you should not modify files. " + protocolPrompt,
 			AllowedTools: []string{"run_cmd", "read_file", "project_tree"},
 			MaxSteps:     8,
 			StepTimeout:  45 * time.Second,

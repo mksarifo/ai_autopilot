@@ -143,6 +143,67 @@ func TestParseEnvelopeStrict(t *testing.T) {
 	}
 }
 
+func TestParseEnvelope_FinalContentFallbackFromTextField(t *testing.T) {
+	env, err := parseEnvelope([]byte(`{"type":"final","content":"","text":"done via text field"}`))
+	if err != nil {
+		t.Fatalf("expected fallback text field to be accepted, got error: %v", err)
+	}
+	if env.Final == nil || env.Final.Content != "done via text field" {
+		t.Fatalf("unexpected final envelope: %#v", env)
+	}
+}
+
+func TestParseEnvelope_FinalContentFallbackFromArgsJSON(t *testing.T) {
+	env, err := parseEnvelope([]byte(`{"type":"final","content":"","args":{"json":"done via args json"}}`))
+	if err != nil {
+		t.Fatalf("expected fallback args.json to be accepted, got error: %v", err)
+	}
+	if env.Final == nil || env.Final.Content != "done via args json" {
+		t.Fatalf("unexpected final envelope: %#v", env)
+	}
+}
+
+func TestParseEnvelope_AllowsEmptyFinalContentForRuntimeRecovery(t *testing.T) {
+	env, err := parseEnvelope([]byte(`{"type":"final","content":""}`))
+	if err != nil {
+		t.Fatalf("expected empty final content to parse for runtime recovery, got error: %v", err)
+	}
+	if env.Final == nil {
+		t.Fatalf("expected final envelope")
+	}
+	if env.Final.Content != "" {
+		t.Fatalf("expected empty content, got %q", env.Final.Content)
+	}
+}
+
+func TestParseEnvelopeWithRecovery_FromMarkdownFence(t *testing.T) {
+	raw := []byte("```json\n{\"type\":\"final\",\"content\":\"ok\"}\n```\n")
+	env, recovered, err := parseEnvelopeWithRecovery(raw)
+	if err != nil {
+		t.Fatalf("parseEnvelopeWithRecovery: %v", err)
+	}
+	if !recovered {
+		t.Fatalf("expected recovered=true for fenced JSON envelope")
+	}
+	if env == nil || env.Final == nil || env.Final.Content != "ok" {
+		t.Fatalf("unexpected recovered envelope: %#v", env)
+	}
+}
+
+func TestParseEnvelopeWithRecovery_FromNoisyOutput(t *testing.T) {
+	raw := []byte("Sure, here you go:\n{\"type\":\"tool_call\",\"id\":\"call_1\",\"name\":\"read_file\",\"args\":{\"path\":\"README.md\"}}\nThanks!")
+	env, recovered, err := parseEnvelopeWithRecovery(raw)
+	if err != nil {
+		t.Fatalf("parseEnvelopeWithRecovery: %v", err)
+	}
+	if !recovered {
+		t.Fatalf("expected recovered=true for noisy JSON envelope")
+	}
+	if env == nil || env.ToolCall == nil || env.ToolCall.Name != "read_file" {
+		t.Fatalf("unexpected recovered envelope: %#v", env)
+	}
+}
+
 func TestRuntimeErrorCodeOf(t *testing.T) {
 	err := wrapf(ErrorCodeToolExecution, "test_op", errors.New("boom"), "tool failed")
 	code, ok := ErrorCodeOf(err)
@@ -250,6 +311,36 @@ func TestNormalizeToolCallArgsForTool_ReadFileEmptyJSONWrapperFallback(t *testin
 	}
 	if canonicalObj["path"] != ".autopilot/specs/demo/requirements.md" {
 		t.Fatalf("expected inferred autopilot path, got %#v", canonicalObj["path"])
+	}
+}
+
+func TestNormalizeToolCallArgsForTool_ReadFileWrappedProseInfersPath(t *testing.T) {
+	raw := json.RawMessage(`{"json":"Read README.md first."}`)
+	got, err := normalizeToolCallArgsForTool("read_file", raw)
+	if err != nil {
+		t.Fatalf("normalizeToolCallArgsForTool: %v", err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(got, &obj); err != nil {
+		t.Fatalf("unmarshal normalized: %v", err)
+	}
+	if obj["path"] != "README.md" {
+		t.Fatalf("expected inferred README.md path, got %#v", obj["path"])
+	}
+}
+
+func TestNormalizeToolCallArgsForTool_ProjectTreeWrappedProseFallsBackToDefaultArgs(t *testing.T) {
+	raw := json.RawMessage(`{"json":"Repository tree from root"}`)
+	got, err := normalizeToolCallArgsForTool("project_tree", raw)
+	if err != nil {
+		t.Fatalf("normalizeToolCallArgsForTool: %v", err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(got, &obj); err != nil {
+		t.Fatalf("unmarshal normalized: %v", err)
+	}
+	if len(obj) != 0 {
+		t.Fatalf("expected empty args object fallback, got %#v", obj)
 	}
 }
 
@@ -584,15 +675,15 @@ func TestExecuteRegisteredTool_RunCmdConfirmationRejected(t *testing.T) {
 	}
 
 	rt := New(models.NewRouter(), reg, map[string]agents.Spec{
-		agents.AgentRunner: {
-			ID:           agents.AgentRunner,
-			SystemPrompt: "run",
+		agents.AgentTester: {
+			ID:           agents.AgentTester,
+			SystemPrompt: "test",
 			AllowedTools: []string{"run_cmd"},
 			MaxSteps:     2,
 			StepTimeout:  5 * time.Second,
 		},
 	}, repoRoot, Options{
-		DefaultAgentID:     agents.AgentRunner,
+		DefaultAgentID:     agents.AgentTester,
 		SensitiveTools:     []string{"run_cmd"},
 		ToolConfirmTimeout: 2 * time.Second,
 	})
@@ -604,7 +695,7 @@ func TestExecuteRegisteredTool_RunCmdConfirmationRejected(t *testing.T) {
 
 	events := make(chan Event, 8)
 	result, writeSucceeded, err := rt.executeRegisteredTool(context.Background(), loopParams{
-		AgentID:       agents.AgentRunner,
+		AgentID:       agents.AgentTester,
 		WorkspaceRoot: repoRoot,
 		ToolApprovals: approvals,
 	}, call, events)
@@ -631,15 +722,15 @@ func TestExecuteRegisteredTool_RunCmdConfirmationApproved(t *testing.T) {
 	}
 
 	rt := New(models.NewRouter(), reg, map[string]agents.Spec{
-		agents.AgentRunner: {
-			ID:           agents.AgentRunner,
-			SystemPrompt: "run",
+		agents.AgentTester: {
+			ID:           agents.AgentTester,
+			SystemPrompt: "test",
 			AllowedTools: []string{"run_cmd"},
 			MaxSteps:     2,
 			StepTimeout:  5 * time.Second,
 		},
 	}, repoRoot, Options{
-		DefaultAgentID:     agents.AgentRunner,
+		DefaultAgentID:     agents.AgentTester,
 		SensitiveTools:     []string{"run_cmd"},
 		ToolConfirmTimeout: 2 * time.Second,
 	})
@@ -651,7 +742,7 @@ func TestExecuteRegisteredTool_RunCmdConfirmationApproved(t *testing.T) {
 
 	events := make(chan Event, 8)
 	result, writeSucceeded, err := rt.executeRegisteredTool(context.Background(), loopParams{
-		AgentID:       agents.AgentRunner,
+		AgentID:       agents.AgentTester,
 		WorkspaceRoot: repoRoot,
 		ToolApprovals: approvals,
 	}, call, events)
@@ -727,9 +818,40 @@ func TestRequiresWriteTools_ImplementAPIEndpointIsWriteIntent(t *testing.T) {
 	}
 }
 
+func TestRequiresWriteTools_WriteFileKeywordIsWriteIntent(t *testing.T) {
+	if !requiresWriteTools(`Use write_file with {"path":"a.txt","content":"ok"}`, nil) {
+		t.Fatalf("expected write intent for write_file keyword")
+	}
+}
+
+func TestRequiresWriteTools_ApplyPatchKeywordIsWriteIntent(t *testing.T) {
+	if !requiresWriteTools("apply_patch to update auth store", nil) {
+		t.Fatalf("expected write intent for apply_patch keyword")
+	}
+}
+
 func TestRequiresWriteTools_ImplementationPlanNotWriteIntent(t *testing.T) {
 	if requiresWriteTools("draft an implementation plan only", nil) {
 		t.Fatalf("did not expect write intent for implementation plan wording")
+	}
+}
+
+func TestNormalizeToolName_ExtractsLeadingTokenFromNoisyName(t *testing.T) {
+	got := normalizeToolName(`project_tree} can't call project_tree? Need tool_call format`)
+	if got != "project_tree" {
+		t.Fatalf("expected normalized noisy tool name to project_tree, got %q", got)
+	}
+}
+
+func TestInferPathFromPrompt_DoesNotTreatTaskNumberAsPath(t *testing.T) {
+	if path, ok := inferPathFromPrompt("Task to execute: 2.2. Implement auth flow."); ok {
+		t.Fatalf("did not expect task number to be inferred as path, got %q", path)
+	}
+}
+
+func TestInferStandalonePathPayload_DoesNotTreatTaskNumberAsPath(t *testing.T) {
+	if path := inferStandalonePathPayload("2.2"); path != "" {
+		t.Fatalf("did not expect standalone task number to be inferred as path, got %q", path)
 	}
 }
 
@@ -820,7 +942,7 @@ func TestRuntimeToolLoop_AppendsToolResult(t *testing.T) {
 }
 
 func TestRuntime_DelegateAgentArgsJSONWrapper(t *testing.T) {
-	delegateArgsJSON := `{"agent_id":"planner","prompt":"provide a short plan"}`
+	delegateArgsJSON := `{"agent_id":"architect","prompt":"provide a short architecture plan"}`
 	client := &scriptedClient{responses: []string{
 		mustJSON(t, map[string]any{
 			"type": "tool_call",
@@ -832,7 +954,7 @@ func TestRuntime_DelegateAgentArgsJSONWrapper(t *testing.T) {
 		}),
 		mustJSON(t, map[string]any{
 			"type":    "final",
-			"content": "planner complete",
+			"content": "architect complete",
 		}),
 		mustJSON(t, map[string]any{
 			"type":    "final",
@@ -852,9 +974,9 @@ func TestRuntime_DelegateAgentArgsJSONWrapper(t *testing.T) {
 			MaxSteps:     4,
 			StepTimeout:  5 * time.Second,
 		},
-		agents.AgentPlanner: {
-			ID:           agents.AgentPlanner,
-			SystemPrompt: "plan",
+		agents.AgentArchitect: {
+			ID:           agents.AgentArchitect,
+			SystemPrompt: "architect",
 			AllowedTools: []string{},
 			ModelChain:   []agents.ModelTarget{{Provider: "fake", Model: "m1"}},
 			MaxSteps:     2,
@@ -2901,13 +3023,13 @@ func TestRuntime_ReusesDelegateResultForSameLoopTarget(t *testing.T) {
 			"id":   "del_1",
 			"name": "delegate_agent",
 			"args": map[string]any{
-				"agent_id": "planner",
+				"agent_id": "reviewer",
 				"prompt":   "Inspect sandbox/index.html and summarize issues",
 			},
 		}),
 		mustJSON(t, map[string]any{
 			"type":    "final",
-			"content": "planner done",
+			"content": "reviewer done",
 		}),
 		// Prompt wording changes slightly; runtime should still hard-block
 		// re-delegating to the same target in the same parent loop.
@@ -2916,7 +3038,7 @@ func TestRuntime_ReusesDelegateResultForSameLoopTarget(t *testing.T) {
 			"id":   "del_2",
 			"name": "delegate_agent",
 			"args": map[string]any{
-				"agent_id": "planner",
+				"agent_id": "reviewer",
 				"prompt":   "Please inspect sandbox/index.html and list issues now",
 			},
 		}),
@@ -2934,9 +3056,9 @@ func TestRuntime_ReusesDelegateResultForSameLoopTarget(t *testing.T) {
 			MaxSteps:     6,
 			StepTimeout:  5 * time.Second,
 		},
-		agents.AgentPlanner: {
-			ID:           agents.AgentPlanner,
-			SystemPrompt: "plan",
+		agents.AgentReviewer: {
+			ID:           agents.AgentReviewer,
+			SystemPrompt: "review",
 			AllowedTools: []string{},
 			ModelChain:   []agents.ModelTarget{{Provider: "fake", Model: "m1"}},
 			MaxSteps:     4,
@@ -2956,7 +3078,7 @@ func TestRuntime_ReusesDelegateResultForSameLoopTarget(t *testing.T) {
 		t.Fatalf("RunSession: %v", err)
 	}
 
-	var plannerSwitches int
+	var reviewerSwitches int
 	var sawDone bool
 	var sawReuseSameLoopTarget bool
 	var doneContent string
@@ -2968,23 +3090,23 @@ func TestRuntime_ReusesDelegateResultForSameLoopTarget(t *testing.T) {
 			sawDone = true
 			doneContent = ev.Content
 		}
-		if ev.Type == EventTypeAgentSwitch && strings.Contains(ev.Message, "agent=planner") {
-			plannerSwitches++
+		if ev.Type == EventTypeAgentSwitch && strings.Contains(ev.Message, "agent=reviewer") {
+			reviewerSwitches++
 		}
-		if ev.Type == EventTypeStatus && strings.Contains(ev.Message, "delegate target planner already succeeded in this loop; reusing result") {
+		if ev.Type == EventTypeStatus && strings.Contains(ev.Message, "delegate target reviewer already succeeded in this loop; reusing result") {
 			sawReuseSameLoopTarget = true
 		}
 	}
 	if !sawDone {
 		t.Fatalf("expected done event")
 	}
-	if plannerSwitches != 1 {
-		t.Fatalf("expected exactly one delegate planner loop, got %d", plannerSwitches)
+	if reviewerSwitches != 1 {
+		t.Fatalf("expected exactly one delegate reviewer loop, got %d", reviewerSwitches)
 	}
 	if !sawReuseSameLoopTarget {
 		t.Fatalf("expected same-loop target delegate reuse status")
 	}
-	if doneContent != "planner done" {
+	if doneContent != "reviewer done" {
 		t.Fatalf("expected done content from delegate result, got %q", doneContent)
 	}
 }
@@ -2996,13 +3118,13 @@ func TestRuntime_OrchestratorFinalizesAfterDelegateSuccess(t *testing.T) {
 			"id":   "del_1",
 			"name": "delegate_agent",
 			"args": map[string]any{
-				"agent_id": "planner",
+				"agent_id": "reviewer",
 				"prompt":   "Inspect project and summarize findings",
 			},
 		}),
 		mustJSON(t, map[string]any{
 			"type":    "final",
-			"content": "planner done",
+			"content": "reviewer done",
 		}),
 	}}
 
@@ -3018,9 +3140,9 @@ func TestRuntime_OrchestratorFinalizesAfterDelegateSuccess(t *testing.T) {
 			MaxSteps:     4,
 			StepTimeout:  5 * time.Second,
 		},
-		agents.AgentPlanner: {
-			ID:           agents.AgentPlanner,
-			SystemPrompt: "plan",
+		agents.AgentReviewer: {
+			ID:           agents.AgentReviewer,
+			SystemPrompt: "review",
 			AllowedTools: []string{},
 			ModelChain:   []agents.ModelTarget{{Provider: "fake", Model: "m1"}},
 			MaxSteps:     2,
@@ -3048,13 +3170,13 @@ func TestRuntime_OrchestratorFinalizesAfterDelegateSuccess(t *testing.T) {
 			doneContent = ev.Content
 		}
 	}
-	if doneContent != "planner done" {
+	if doneContent != "reviewer done" {
 		t.Fatalf("expected orchestrator to finalize delegated result, got %q", doneContent)
 	}
 
 	reqs := client.Requests()
 	if len(reqs) != 2 {
-		t.Fatalf("expected exactly 2 model requests (orchestrator + planner), got %d", len(reqs))
+		t.Fatalf("expected exactly 2 model requests (orchestrator + reviewer), got %d", len(reqs))
 	}
 }
 
@@ -3127,6 +3249,9 @@ func TestRuntime_DelegateContextIsolation(t *testing.T) {
 	editorMsgs := reqs[1].Messages
 	if len(editorMsgs) != 3 {
 		t.Fatalf("expected isolated delegate request with 3 messages (system + tool guardrail + user), got %d", len(editorMsgs))
+	}
+	if strings.Contains(editorMsgs[2].Content, "Write constraints: when calling write_file") {
+		t.Fatalf("did not expect write constraints in non-write delegate prompt, got %q", editorMsgs[2].Content)
 	}
 	for _, msg := range editorMsgs {
 		if strings.Contains(msg.Content, "Parent history user content") ||

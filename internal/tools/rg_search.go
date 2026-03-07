@@ -13,6 +13,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"autopilot/internal/repo"
 )
 
 // RgSearchArgs are the structured arguments for the rg_search tool.
@@ -169,6 +171,10 @@ func (t *RgSearchTool) portableSearch(ctx context.Context, repoRoot string, args
 	if err != nil {
 		return RgSearchResult{}, fmt.Errorf("compile pattern: %w", err)
 	}
+	matcher, err := repo.LoadIgnoreMatcher(repoRoot)
+	if err != nil {
+		return RgSearchResult{}, fmt.Errorf("load .gitignore: %w", err)
+	}
 	searchPaths := args.Paths
 	if len(searchPaths) == 0 {
 		searchPaths = []string{"."}
@@ -196,15 +202,24 @@ func (t *RgSearchTool) portableSearch(ctx context.Context, repoRoot string, args
 				return ctx.Err()
 			default:
 			}
+			relPath, err := ToRepoRelative(repoRoot, path)
+			if err != nil {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if matcher.ShouldIgnore(relPath, d.IsDir()) {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
 			if d.IsDir() {
 				name := d.Name()
 				if name == ".git" || name == "node_modules" {
 					return filepath.SkipDir
 				}
-				return nil
-			}
-			relPath, err := ToRepoRelative(repoRoot, path)
-			if err != nil {
 				return nil
 			}
 			if args.Glob != "" {

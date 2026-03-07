@@ -44,9 +44,11 @@ Autopilot targets a middle path:
 
 - Built-in agents:
   - `orchestrator`
-  - `planner`
+  - `architect`
   - `editor`
-  - `runner`
+  - `reviewer`
+  - `security_analyst`
+  - `tester`
 - Agents are declarative specs, not embedded logic.
 - You can create your own agents.
 
@@ -95,15 +97,16 @@ All tool I/O is structured JSON with repo-root sandboxing.
 
 ## Spec-Driven Delivery
 
-- `/spec` workflow with approval gates (`Y/N`)
+- `/spec` supports both interactive and autonomous execution modes
 - Workspace-scoped artifacts:
   - `requirements.md`
   - `design.md`
   - `tasks.md`
+  - `tasks.json`
   - `workflow.json`
-- Sequential clarification Q&A (one question at a time)
-- Phase-specific review gates (Clarification/Requirements/Design/Tasks)
-- Task execution with optional parallel batches (`[parallel:<group>]`) and state persistence
+- Clarification enhancement pass (orchestrator expands prompt into an implementation-ready brief)
+- Interactive review gates remain available for Requirements/Design/Tasks
+- Autonomous mode maintains a task graph, verification loop, and escalation-only stop points
 
 ## Architecture
 

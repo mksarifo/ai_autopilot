@@ -23,12 +23,12 @@ func newTestModel() model {
 	ti.Focus()
 	return model{
 		rt:                    &runtime.Runtime{},
-		opts:                  Options{DefaultAgentID: "orchestrator", AgentIDs: []string{"orchestrator", "editor", "runner", "planner"}, MaxLogLines: 1200},
+		opts:                  Options{DefaultAgentID: "orchestrator", AgentIDs: []string{"orchestrator", "architect", "editor", "reviewer", "security_analyst", "tester"}, MaxLogLines: 1200},
 		input:                 ti,
 		status:                "Idle",
 		workspaceRel:          ".",
 		activeAgent:           "orchestrator",
-		agentIDs:              []string{"orchestrator", "editor", "runner", "planner"},
+		agentIDs:              []string{"orchestrator", "architect", "editor", "reviewer", "security_analyst", "tester"},
 		toolLines:             []string{"No tool activity yet."},
 		diffLines:             []string{"No diff preview."},
 		patchDecisions:        make(chan runtime.PatchDecision, 2),
@@ -188,6 +188,62 @@ func TestCommandHandlersWorkspaceAndAgent(t *testing.T) {
 	}
 }
 
+func TestHeaderAgentLabelUsesRunningAgent(t *testing.T) {
+	m := newTestModel()
+	m.running = true
+	m.currentRunAgent = "architect"
+	if got := m.headerAgentLabel(); got != "architect" {
+		t.Fatalf("expected running agent label, got %q", got)
+	}
+
+	m.currentRunAgent = ""
+	m.activeSessionsByAgent["editor"] = 1
+	if got := m.headerAgentLabel(); got != "editor" {
+		t.Fatalf("expected active session agent label, got %q", got)
+	}
+
+	m.running = false
+	if got := m.headerAgentLabel(); got != "orchestrator" {
+		t.Fatalf("expected selected agent label when idle, got %q", got)
+	}
+}
+
+func TestRenderTopBar_HidesReviewBadgeWhileRunning(t *testing.T) {
+	m := newTestModel()
+	m.specCtl = specflow.NewController(&runtime.Runtime{}, t.TempDir(), nil)
+	m.specState = specflow.State{
+		Phase:            specflow.PhaseRequirements,
+		AwaitingApproval: true,
+	}
+	m.running = true
+	m.loaderHint = "spec approve"
+	m.width = 140
+	got := m.renderTopBar(140)
+	if strings.Contains(strings.ToLower(got), "review y/n") {
+		t.Fatalf("did not expect review badge while running, got %q", got)
+	}
+}
+
+func TestTypedConfirmationOnEnter_ApprovesPatch(t *testing.T) {
+	m := newTestModel()
+	m.pendingConfirmID = "patch_1"
+	m.pendingConfirmTool = "apply_patch"
+	m.input.SetValue("yes")
+
+	m = mustUpdate(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.pendingConfirmID != "" || m.pendingConfirmTool != "" {
+		t.Fatalf("expected pending confirmation to be cleared")
+	}
+	select {
+	case d := <-m.patchDecisions:
+		if d.ID != "patch_1" || !d.Approve {
+			t.Fatalf("unexpected patch decision: %+v", d)
+		}
+	default:
+		t.Fatalf("expected patch decision to be sent")
+	}
+}
+
 func TestCommandHandlersChangesPolicy(t *testing.T) {
 	m := newTestModel()
 	if m.allowAllChangesForWorkspace() {
@@ -261,6 +317,15 @@ func TestNormalizeHealthLinesTrimsAndDedupes(t *testing.T) {
 	}
 	if got[0] != "openai: ok" || got[1] != "ollama: ok" {
 		t.Fatalf("unexpected normalized lines: %v", got)
+	}
+}
+
+func TestCompactSpecStatus(t *testing.T) {
+	in := "[spec demo/requirements] Feedback applied to requirements.md. Requirements ready."
+	got := compactSpecStatus(in)
+	want := "Feedback applied to requirements.md. Requirements ready."
+	if got != want {
+		t.Fatalf("unexpected compact spec status: got=%q want=%q", got, want)
 	}
 }
 
@@ -341,7 +406,7 @@ func TestSpecGateAppearsImmediatelyAfterRuntimeDone(t *testing.T) {
 	m.specCtl = specflow.NewController(&runtime.Runtime{}, root, nil)
 
 	m = mustUpdate(t, m, runtimeEventMsg{
-		event: runtime.Event{Type: runtime.EventTypeDone, AgentID: "planner", Content: "ok"},
+		event: runtime.Event{Type: runtime.EventTypeDone, AgentID: "architect", Content: "ok"},
 	})
 
 	if m.status != "Tasks review pending (press Y to approve / N to revise)" {
@@ -359,6 +424,60 @@ func TestSpecGateAppearsImmediatelyAfterRuntimeDone(t *testing.T) {
 	}
 }
 
+func TestAutonomousSpecGateDoesNotAppearForLegacyApprovalFlags(t *testing.T) {
+	root := t.TempDir()
+	workspace := "workspace"
+	feature := "demo-feature"
+	workflowDir := filepath.Join(root, workspace, ".autopilot", "specs", feature)
+	if err := os.MkdirAll(workflowDir, 0o755); err != nil {
+		t.Fatalf("mkdir workflow dir: %v", err)
+	}
+	workflow := map[string]any{
+		"version":                     1,
+		"active":                      true,
+		"workspace":                   workspace,
+		"feature_name":                feature,
+		"phase":                       "requirements",
+		"mode":                        "new",
+		"execution_mode":              "autonomous",
+		"autonomy_state":              "running",
+		"awaiting_approval":           true,
+		"awaiting_feedback":           false,
+		"awaiting_start_confirmation": false,
+		"armed":                       false,
+		"current_task_id":             "",
+		"task_attempts":               map[string]int{},
+		"last_error":                  "",
+	}
+	raw, err := json.Marshal(workflow)
+	if err != nil {
+		t.Fatalf("marshal workflow: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(workflowDir, "workflow.json"), raw, 0o644); err != nil {
+		t.Fatalf("write workflow.json: %v", err)
+	}
+
+	m := newTestModel()
+	m.workspaceRel = workspace
+	m.specCtl = specflow.NewController(&runtime.Runtime{}, root, nil)
+
+	m = mustUpdate(t, m, runtimeEventMsg{
+		event: runtime.Event{Type: runtime.EventTypeDone, AgentID: "architect", Content: "ok"},
+	})
+
+	if strings.Contains(m.status, "review pending") {
+		t.Fatalf("did not expect review pending status in autonomous mode, got %q", m.status)
+	}
+	for _, msg := range m.messages {
+		if msg.Role == "system" && strings.Contains(msg.Content, "review is pending") {
+			t.Fatalf("did not expect review gate notice in autonomous mode, got %q", msg.Content)
+		}
+	}
+	if _, notice, _, _ := m.specGateNotice(); notice != "" {
+		t.Fatalf("expected no spec gate notice in autonomous mode, got %q", notice)
+	}
+}
+
 func TestAwaitingApproval_EnterStartsSpecFeedbackDirectly(t *testing.T) {
 	root := t.TempDir()
 	workspace := "workspace"
@@ -372,7 +491,7 @@ func TestAwaitingApproval_EnterStartsSpecFeedbackDirectly(t *testing.T) {
 		"active":                      true,
 		"workspace":                   workspace,
 		"feature_name":                feature,
-		"phase":                       "clarification",
+		"phase":                       "requirements",
 		"mode":                        "new",
 		"awaiting_approval":           true,
 		"awaiting_feedback":           false,
@@ -479,7 +598,7 @@ func TestSensitiveToolConfirmationApprovalFlow(t *testing.T) {
 	m = mustUpdate(t, m, runtimeEventMsg{
 		event: runtime.Event{
 			Type:      runtime.EventTypeToolConfirm,
-			AgentID:   "runner",
+			AgentID:   "tester",
 			ToolName:  "run_cmd",
 			ConfirmID: "call_1",
 			Message:   "Confirm run_cmd: go test ./...",

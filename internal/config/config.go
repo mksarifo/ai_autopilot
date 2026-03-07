@@ -24,6 +24,7 @@ type Config struct {
 	Agents      map[string]agents.Spec `yaml:"agents"`
 	Tools       ToolsConfig            `yaml:"tools"`
 	Runtime     RuntimeConfig          `yaml:"runtime"`
+	Specflow    SpecflowConfig         `yaml:"specflow"`
 	TUI         TUIConfig              `yaml:"tui"`
 }
 
@@ -81,6 +82,16 @@ type RuntimeConfig struct {
 	MaxRepeatedToolErrors int            `yaml:"max_repeated_tool_errors"`
 	MaxDelegateDepth      int            `yaml:"max_delegate_depth"`
 	PatchConfirmTimeout   time.Duration  `yaml:"patch_confirm_timeout"`
+}
+
+type SpecflowConfig struct {
+	DefaultExecutionMode string `yaml:"default_execution_mode"`
+	ApprovalPolicy       string `yaml:"approval_policy"`
+	AssumptionPolicy     string `yaml:"assumption_policy"`
+	VerificationPolicy   string `yaml:"verification_policy"`
+	EscalationPolicy     string `yaml:"escalation_policy"`
+	MaxTaskRetries       int    `yaml:"max_task_retries"`
+	SwarmWidth           int    `yaml:"swarm_width"`
 }
 
 type TUIConfig struct {
@@ -161,6 +172,15 @@ func Default() Config {
 			MaxRepeatedToolErrors: 4,
 			MaxDelegateDepth:      2,
 			PatchConfirmTimeout:   120 * time.Second,
+		},
+		Specflow: SpecflowConfig{
+			DefaultExecutionMode: "autonomous",
+			ApprovalPolicy:       "escalation_only",
+			AssumptionPolicy:     "bounded_assumptions",
+			VerificationPolicy:   "both",
+			EscalationPolicy:     "stop_on_blocked",
+			MaxTaskRetries:       3,
+			SwarmWidth:           3,
 		},
 		TUI: TUIConfig{
 			MaxLogLines:      1200,
@@ -247,6 +267,27 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Runtime.PatchConfirmTimeout <= 0 {
 		c.Runtime.PatchConfirmTimeout = 120 * time.Second
+	}
+	if strings.TrimSpace(c.Specflow.DefaultExecutionMode) == "" {
+		c.Specflow.DefaultExecutionMode = Default().Specflow.DefaultExecutionMode
+	}
+	if strings.TrimSpace(c.Specflow.ApprovalPolicy) == "" {
+		c.Specflow.ApprovalPolicy = Default().Specflow.ApprovalPolicy
+	}
+	if strings.TrimSpace(c.Specflow.AssumptionPolicy) == "" {
+		c.Specflow.AssumptionPolicy = Default().Specflow.AssumptionPolicy
+	}
+	if strings.TrimSpace(c.Specflow.VerificationPolicy) == "" {
+		c.Specflow.VerificationPolicy = Default().Specflow.VerificationPolicy
+	}
+	if strings.TrimSpace(c.Specflow.EscalationPolicy) == "" {
+		c.Specflow.EscalationPolicy = Default().Specflow.EscalationPolicy
+	}
+	if c.Specflow.MaxTaskRetries <= 0 {
+		c.Specflow.MaxTaskRetries = Default().Specflow.MaxTaskRetries
+	}
+	if c.Specflow.SwarmWidth <= 0 {
+		c.Specflow.SwarmWidth = Default().Specflow.SwarmWidth
 	}
 	if c.Tools.RgSearchTimeout <= 0 {
 		c.Tools.RgSearchTimeout = 10 * time.Second
@@ -436,6 +477,27 @@ func (c *Config) Validate() error {
 	}
 	if c.Runtime.MaxRepeatedToolErrors < 1 {
 		return fmt.Errorf("runtime.max_repeated_tool_errors must be >= 1")
+	}
+	if !oneOf(strings.TrimSpace(c.Specflow.DefaultExecutionMode), "interactive", "autonomous") {
+		return fmt.Errorf("specflow.default_execution_mode must be one of interactive, autonomous")
+	}
+	if !oneOf(strings.TrimSpace(c.Specflow.ApprovalPolicy), "manual", "escalation_only", "auto") {
+		return fmt.Errorf("specflow.approval_policy must be one of manual, escalation_only, auto")
+	}
+	if !oneOf(strings.TrimSpace(c.Specflow.AssumptionPolicy), "ask_first", "bounded_assumptions") {
+		return fmt.Errorf("specflow.assumption_policy must be one of ask_first, bounded_assumptions")
+	}
+	if !oneOf(strings.TrimSpace(c.Specflow.VerificationPolicy), "task_level", "batch_level", "both") {
+		return fmt.Errorf("specflow.verification_policy must be one of task_level, batch_level, both")
+	}
+	if !oneOf(strings.TrimSpace(c.Specflow.EscalationPolicy), "stop_on_blocked", "continue_on_noncritical") {
+		return fmt.Errorf("specflow.escalation_policy must be one of stop_on_blocked, continue_on_noncritical")
+	}
+	if c.Specflow.MaxTaskRetries < 1 {
+		return fmt.Errorf("specflow.max_task_retries must be >= 1")
+	}
+	if c.Specflow.SwarmWidth < 1 {
+		return fmt.Errorf("specflow.swarm_width must be >= 1")
 	}
 	for i, mt := range c.Models.DefaultChain {
 		if strings.TrimSpace(mt.Provider) == "" || strings.TrimSpace(mt.Model) == "" {
@@ -647,6 +709,16 @@ func isHexString(v string) bool {
 		return false
 	}
 	return true
+}
+
+func oneOf(value string, allowed ...string) bool {
+	value = strings.TrimSpace(strings.ToLower(value))
+	for _, item := range allowed {
+		if value == item {
+			return true
+		}
+	}
+	return false
 }
 
 // RunCmdAllowlistPrefixes parses configured allowlist strings into argv prefixes.

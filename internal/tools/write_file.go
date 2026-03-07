@@ -70,12 +70,20 @@ func (t *WriteFileTool) Call(ctx context.Context, repoRoot string, rawArgs json.
 	}
 
 	parent := filepath.Dir(fullPath)
-	// Create parent directories when explicitly requested, and also when they
-	// are missing. This keeps write_file robust for model calls that omit
-	// create_dirs but target nested paths.
-	if args.CreateDirs || parentMissing(parent) {
+	if args.CreateDirs {
 		if err := os.MkdirAll(parent, 0o755); err != nil {
 			return nil, fmt.Errorf("create parent directories: %w", err)
+		}
+	} else {
+		info, err := os.Stat(parent)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, errors.New("parent directory does not exist; set create_dirs=true")
+		}
+		if err != nil {
+			return nil, fmt.Errorf("stat parent directory: %w", err)
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("parent path %q is not a directory", filepath.Dir(args.Path))
 		}
 	}
 
@@ -121,14 +129,6 @@ func (t *WriteFileTool) Call(ctx context.Context, repoRoot string, rawArgs json.
 		Overwritten: exists,
 		Unchanged:   false,
 	}, nil
-}
-
-func parentMissing(parent string) bool {
-	info, err := os.Stat(parent)
-	if err == nil {
-		return !info.IsDir()
-	}
-	return errors.Is(err, os.ErrNotExist)
 }
 
 func validateWriteTargetPath(path string) error {

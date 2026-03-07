@@ -10,6 +10,46 @@ import (
 	"autopilot/internal/models"
 )
 
+var strictEnvelopeFormat = &models.ResponseFormat{
+	Type: "json_schema",
+	JSONSchema: &models.JSONSchemaSpec{
+		Name:   "agent_envelope",
+		Strict: true,
+		Schema: map[string]any{
+			"type":                 "object",
+			"additionalProperties": false,
+			// OpenAI strict schema currently requires required to include
+			// every property at this object level.
+			"required": []string{"type", "content", "id", "name", "args"},
+			"properties": map[string]any{
+				"type": map[string]any{
+					"type": "string",
+					"enum": []string{"final", "tool_call"},
+				},
+				"content": map[string]any{
+					"type": "string",
+				},
+				"id": map[string]any{
+					"type": "string",
+				},
+				"name": map[string]any{
+					"type": "string",
+				},
+				"args": map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"required":             []string{"json"},
+					"properties": map[string]any{
+						// Provider-side strict schema is limited for dynamic objects.
+						// We carry tool args as a JSON string and unwrap it in runtime.
+						"json": map[string]any{"type": "string"},
+					},
+				},
+			},
+		},
+	},
+}
+
 func sanitizeHistory(in []models.Message) []models.Message {
 	if len(in) == 0 {
 		return nil
@@ -41,45 +81,7 @@ func isolateDelegateHistory(_ []models.Message) []models.Message {
 }
 
 func strictEnvelopeResponseFormat() *models.ResponseFormat {
-	return &models.ResponseFormat{
-		Type: "json_schema",
-		JSONSchema: &models.JSONSchemaSpec{
-			Name:   "agent_envelope",
-			Strict: true,
-			Schema: map[string]any{
-				"type":                 "object",
-				"additionalProperties": false,
-				// OpenAI strict schema currently requires required to include
-				// every property at this object level.
-				"required": []string{"type", "content", "id", "name", "args"},
-				"properties": map[string]any{
-					"type": map[string]any{
-						"type": "string",
-						"enum": []string{"final", "tool_call"},
-					},
-					"content": map[string]any{
-						"type": "string",
-					},
-					"id": map[string]any{
-						"type": "string",
-					},
-					"name": map[string]any{
-						"type": "string",
-					},
-					"args": map[string]any{
-						"type":                 "object",
-						"additionalProperties": false,
-						"required":             []string{"json"},
-						"properties": map[string]any{
-							// Provider-side strict schema is limited for dynamic objects.
-							// We carry tool args as a JSON string and unwrap it in runtime.
-							"json": map[string]any{"type": "string"},
-						},
-					},
-				},
-			},
-		},
-	}
+	return strictEnvelopeFormat
 }
 
 func (r *Runtime) filterEligibleModelChain(chain []agents.ModelTarget, strikes map[string]int, skipNotified map[string]bool, agentID string, events chan<- Event) []agents.ModelTarget {
@@ -88,7 +90,7 @@ func (r *Runtime) filterEligibleModelChain(chain []agents.ModelTarget, strikes m
 	}
 	limit := r.providerStrikeLimit
 	if limit <= 0 || len(strikes) == 0 {
-		return append([]agents.ModelTarget(nil), chain...)
+		return chain
 	}
 
 	filtered := make([]agents.ModelTarget, 0, len(chain))
@@ -289,11 +291,11 @@ func protocolRepairInstruction(parseErr error) string {
 		msg = parseErr.Error()
 	}
 	if strings.Contains(msg, "unknown envelope type") {
-		return "Protocol violation: `type` must be `\"final\"` or `\"tool_call\"` only. " +
+		return "Protocol violation: for this reply, `type` must be `\"final\"` or `\"tool_call\"` only. " +
 			"For tool use, output exactly: " +
 			"{\"type\":\"tool_call\",\"id\":\"call_1\",\"name\":\"<tool_name>\",\"args\":{...}}"
 	}
-	return "Protocol violation: return exactly one JSON envelope object with a non-empty `type`. " +
+	return "Protocol violation: in your next reply, return exactly one JSON envelope object with a non-empty `type`. " +
 		"Allowed shapes are final or tool_call. Do not include any extra text."
 }
 
@@ -301,7 +303,7 @@ func selfReflectionInstruction() string {
 	return "Self-check your previous response against the user request and prior tool results. " +
 		"If changes are still required, return a tool_call envelope. " +
 		"If the result is already correct and complete, return a final envelope. " +
-		"Output exactly one JSON envelope and no extra text."
+		"In this next reply, output exactly one JSON envelope and no extra text."
 }
 
 func toolRecoveryHint(toolName string, toolErr error, allowedTools []string, registeredTools []string) string {

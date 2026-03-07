@@ -119,6 +119,7 @@ type Runtime struct {
 	patchConfirmTimeout   time.Duration
 	toolConfirmTimeout    time.Duration
 	sensitiveTools        map[string]struct{}
+	toolGuardrailPrompts  map[string]string
 	logger                *logging.Logger
 }
 

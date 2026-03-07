@@ -216,3 +216,50 @@ func TestRouter_UsesTargetTemperature(t *testing.T) {
 		t.Fatalf("expected target temperature %v, got %v", targetTemp, gotTemp)
 	}
 }
+
+func TestRouter_CancelsAttemptContextAfterSuccessfulStreamDrain(t *testing.T) {
+	router := NewRouter()
+	canceled := make(chan struct{})
+	router.AddClient(&fakeClient{
+		provider: "ok",
+		streamFn: func(ctx context.Context, req Request) (<-chan StreamEvent, error) {
+			go func() {
+				<-ctx.Done()
+				close(canceled)
+			}()
+			ch := make(chan StreamEvent, 2)
+			ch <- StreamEvent{Kind: StreamEventKindContent, Content: "hello"}
+			ch <- StreamEvent{Kind: StreamEventKindDone}
+			close(ch)
+			return ch, nil
+		},
+	})
+
+	selection, err := router.Stream(context.Background(), []agents.ModelTarget{
+		{Provider: "ok", Model: "m1"},
+	}, Request{FirstTokenTimeout: 50 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("router.Stream: %v", err)
+	}
+
+	ev, ok := <-selection.Events
+	if !ok {
+		t.Fatalf("expected first event")
+	}
+	if ev.Kind != StreamEventKindContent || ev.Content != "hello" {
+		t.Fatalf("unexpected first event: %+v", ev)
+	}
+	select {
+	case <-canceled:
+		t.Fatalf("attempt context canceled before stream was drained")
+	default:
+	}
+
+	for range selection.Events {
+	}
+	select {
+	case <-canceled:
+	case <-time.After(100 * time.Millisecond):
+		t.Fatalf("expected attempt context cancellation after stream drain")
+	}
+}

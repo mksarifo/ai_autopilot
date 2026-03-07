@@ -50,11 +50,13 @@ func New(router *models.Router, toolRegistry *tools.Registry, specs map[string]a
 	}
 
 	copiedSpecs := make(map[string]agents.Spec, len(specs))
+	toolGuardrailPrompts := make(map[string]string, len(specs))
 	for id, spec := range specs {
 		copySpec := spec
 		copySpec.AllowedTools = append([]string(nil), spec.AllowedTools...)
 		copySpec.ModelChain = append([]agents.ModelTarget(nil), spec.ModelChain...)
 		copiedSpecs[id] = copySpec
+		toolGuardrailPrompts[id] = buildToolGuardrailPrompt(copySpec.AllowedTools)
 	}
 	sensitiveTools := make(map[string]struct{})
 	for _, name := range opts.SensitiveTools {
@@ -84,6 +86,7 @@ func New(router *models.Router, toolRegistry *tools.Registry, specs map[string]a
 		patchConfirmTimeout:   opts.PatchConfirmTimeout,
 		toolConfirmTimeout:    opts.ToolConfirmTimeout,
 		sensitiveTools:        sensitiveTools,
+		toolGuardrailPrompts:  toolGuardrailPrompts,
 		logger:                opts.Logger,
 	}
 }
@@ -102,6 +105,15 @@ func (r *Runtime) ResolveEffectiveModelChain(agentID string) ([]agents.ModelTarg
 		return append([]agents.ModelTarget(nil), r.defaultModelChain...), nil
 	}
 	return nil, errorf(ErrorCodeInvalidInput, "resolve_model_chain", "agent %q has no model_chain and no global default chain is configured", agentID)
+}
+
+// HasAgent reports whether a given agent id is registered in the runtime.
+func (r *Runtime) HasAgent(agentID string) bool {
+	if r == nil {
+		return false
+	}
+	_, ok := r.agents[strings.TrimSpace(agentID)]
+	return ok
 }
 
 // RunSession starts one agent session and emits events.
@@ -275,4 +287,19 @@ func isExpectedWorkflowToolBlock(err error) bool {
 	}
 	msg := strings.ToLower(strings.TrimSpace(err.Error()))
 	return strings.Contains(msg, "tools are disabled for this workflow")
+}
+
+func (r *Runtime) toolGuardrailPrompt(agentID string, allowedTools []string) string {
+	if r == nil {
+		return buildToolGuardrailPrompt(allowedTools)
+	}
+	if prompt := strings.TrimSpace(r.toolGuardrailPrompts[agentID]); prompt != "" {
+		return prompt
+	}
+	prompt := buildToolGuardrailPrompt(allowedTools)
+	if r.toolGuardrailPrompts == nil {
+		r.toolGuardrailPrompts = make(map[string]string)
+	}
+	r.toolGuardrailPrompts[agentID] = prompt
+	return prompt
 }

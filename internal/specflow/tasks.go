@@ -30,6 +30,8 @@ type taskItem struct {
 
 var taskLinePattern = regexp.MustCompile(`^(\s*)- \[( |~|x)\] (\d+(?:\.\d+)*)(?:\.)?\s+(.+?)\s*$`)
 var parallelTagPattern = regexp.MustCompile(`(?i)\[(?:parallel|p):\s*([a-z0-9][a-z0-9_-]*)\]`)
+var requirementsRefLinePattern = regexp.MustCompile(`(?mi)^-?\s*_requirements:\s*\d+(?:\.\d+)*(?:\s*,\s*\d+(?:\.\d+)*)*_?\s*$`)
+var bootstrapTaskTitlePattern = regexp.MustCompile(`(?i)\b(setup|set up|scaffold|initialize|initialise|bootstrap|dependency install|install dependencies|project structure|init project|create project)\b`)
 
 func parseTaskItems(content string) ([]taskItem, []string) {
 	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
@@ -195,15 +197,20 @@ func setTaskStatus(path string, number string, status taskStatus) error {
 }
 
 func validateTasksDocument(content string) error {
+	if !strings.Contains(strings.ToLower(content), "# implementation plan") {
+		return fmt.Errorf("tasks document must start with '# Implementation Plan'")
+	}
 	items, lines := parseTaskItems(content)
 	if len(items) == 0 {
 		return fmt.Errorf("tasks document must include at least one checkbox task")
 	}
-	if len(items) < 10 {
-		return fmt.Errorf("tasks document must include at least 10 coding tasks for exhaustive breakdown")
+	if len(items) < 12 {
+		return fmt.Errorf("tasks document must include at least 12 coding tasks for exhaustive breakdown")
 	}
 	seen := make(map[string]struct{}, len(items))
 	parallelGroups := make(map[string]int)
+	topLevelCount := 0
+	subtaskCount := 0
 	for _, it := range items {
 		if _, ok := seen[it.Number]; ok {
 			return fmt.Errorf("duplicate task number: %s", it.Number)
@@ -213,12 +220,30 @@ func validateTasksDocument(content string) error {
 		if len(segments) > 2 {
 			return fmt.Errorf("task %s exceeds max two hierarchy levels", it.Number)
 		}
+		if len(segments) == 1 {
+			topLevelCount++
+		}
+		if len(segments) == 2 {
+			subtaskCount++
+		}
+		if len(strings.TrimSpace(it.Title)) < 8 {
+			return fmt.Errorf("task %s title is too short; use specific implementation wording", it.Number)
+		}
 		if strings.TrimSpace(it.Requirements) == "" {
 			return fmt.Errorf("task %s is missing requirements reference", it.Number)
+		}
+		if !requirementsRefLinePattern.MatchString(strings.TrimSpace(it.Requirements)) {
+			return fmt.Errorf("task %s has invalid requirements reference format", it.Number)
 		}
 		if strings.TrimSpace(it.ParallelGroup) != "" {
 			parallelGroups[it.ParallelGroup]++
 		}
+	}
+	if topLevelCount < 4 {
+		return fmt.Errorf("tasks document must include at least 4 top-level tasks")
+	}
+	if subtaskCount < 6 {
+		return fmt.Errorf("tasks document must include at least 6 subtasks for granular breakdown")
 	}
 	for i, it := range items {
 		blockStart := it.LineIndex + 1
@@ -258,6 +283,22 @@ func validateTasksDocument(content string) error {
 		}
 	}
 	return nil
+}
+
+func validateTasksIncludeBootstrap(content string) error {
+	items, _ := parseTaskItems(content)
+	if len(items) == 0 {
+		return fmt.Errorf("tasks document must include at least one checkbox task")
+	}
+	for _, it := range items {
+		if taskDepth(it.Number) != 1 {
+			continue
+		}
+		if bootstrapTaskTitlePattern.MatchString(strings.TrimSpace(it.Title)) {
+			return nil
+		}
+	}
+	return fmt.Errorf("tasks must include at least one top-level setup/scaffolding task because workspace appears uninitialized")
 }
 
 func orderedTaskNumbers(items []taskItem) []string {

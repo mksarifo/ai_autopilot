@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	stdlog "log"
 	"net/http"
 	"net/url"
@@ -24,6 +25,7 @@ import (
 )
 
 var appLogger *logging.Logger
+var appLoggerAlsoStderr bool
 
 func main() {
 	cwd, err := os.Getwd()
@@ -50,6 +52,7 @@ func main() {
 	}
 	defer logFile.Close()
 	appLogger = logger
+	appLoggerAlsoStderr = cfg.Logging.AlsoStderr
 	appLogger.Infow(
 		"startup",
 		logging.F("app", "autopilot"),
@@ -90,7 +93,15 @@ func main() {
 		PatchConfirmTimeout:   cfg.Runtime.PatchConfirmTimeout,
 		Logger:                appLogger,
 	})
-	specCtl := specflow.NewController(rt, root.Path, appLogger)
+	specCtl := specflow.NewControllerWithOptions(rt, root.Path, appLogger, specflow.Options{
+		DefaultExecutionMode: specflow.ExecutionMode(strings.ToLower(strings.TrimSpace(cfg.Specflow.DefaultExecutionMode))),
+		ApprovalPolicy:       strings.TrimSpace(cfg.Specflow.ApprovalPolicy),
+		AssumptionPolicy:     strings.TrimSpace(cfg.Specflow.AssumptionPolicy),
+		VerificationPolicy:   strings.TrimSpace(cfg.Specflow.VerificationPolicy),
+		EscalationPolicy:     strings.TrimSpace(cfg.Specflow.EscalationPolicy),
+		MaxTaskRetries:       cfg.Specflow.MaxTaskRetries,
+		SwarmWidth:           cfg.Specflow.SwarmWidth,
+	})
 	specCtl.SetAgentParallelSpawnLimits(cfg.Runtime.AgentParallelSpawns)
 
 	if err := tui.Run(rt, tui.Options{
@@ -264,7 +275,11 @@ func setupLogger(repoRoot string, cfg *config.Config) (*logging.Logger, *os.File
 		_ = logFile.Close()
 		return nil, nil, "", err
 	}
-	base := stdlog.New(logFile, "", stdlog.LstdFlags|stdlog.Lmicroseconds)
+	var sink io.Writer = logFile
+	if cfg.Logging.AlsoStderr {
+		sink = io.MultiWriter(logFile, os.Stderr)
+	}
+	base := stdlog.New(sink, "", stdlog.LstdFlags|stdlog.Lmicroseconds)
 	logger := logging.New(base, level)
 	return logger, logFile, logPath, nil
 }
@@ -272,6 +287,9 @@ func setupLogger(repoRoot string, cfg *config.Config) (*logging.Logger, *os.File
 func fatalf(format string, args ...any) {
 	if appLogger != nil {
 		appLogger.Errorw("fatal", logging.F("error", fmt.Sprintf(format, args...)))
+		if appLoggerAlsoStderr {
+			os.Exit(1)
+		}
 	}
 	fmt.Fprintf(os.Stderr, format+"\n", args...)
 	os.Exit(1)

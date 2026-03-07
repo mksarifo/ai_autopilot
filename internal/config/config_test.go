@@ -149,6 +149,15 @@ func TestDefaultRuntimeReliabilityValues(t *testing.T) {
 	if cfg.Runtime.MaxRepeatedToolErrors != 4 {
 		t.Fatalf("unexpected max_repeated_tool_errors: %d", cfg.Runtime.MaxRepeatedToolErrors)
 	}
+	if cfg.Specflow.DefaultExecutionMode != "autonomous" {
+		t.Fatalf("unexpected specflow.default_execution_mode: %q", cfg.Specflow.DefaultExecutionMode)
+	}
+	if cfg.Specflow.ApprovalPolicy != "escalation_only" {
+		t.Fatalf("unexpected specflow.approval_policy: %q", cfg.Specflow.ApprovalPolicy)
+	}
+	if cfg.Specflow.MaxTaskRetries != 3 || cfg.Specflow.SwarmWidth != 3 {
+		t.Fatalf("unexpected specflow retry/sizing defaults: %+v", cfg.Specflow)
+	}
 }
 
 func TestValidateRuntimeReliabilityBounds(t *testing.T) {
@@ -200,6 +209,18 @@ func TestValidateRuntimeReliabilityBounds(t *testing.T) {
 	cfg.Models.DefaultChain[0].Temperature = &badTemp
 	if err := cfg.Validate(); err == nil {
 		t.Fatalf("expected validation error for models.default_chain temperature")
+	}
+
+	cfg = Default()
+	cfg.Specflow.DefaultExecutionMode = "legacy"
+	if err := cfg.Validate(); err == nil {
+		t.Fatalf("expected validation error for specflow.default_execution_mode")
+	}
+
+	cfg = Default()
+	cfg.Specflow.SwarmWidth = 0
+	if err := cfg.Validate(); err == nil {
+		t.Fatalf("expected validation error for specflow.swarm_width")
 	}
 }
 

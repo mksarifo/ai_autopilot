@@ -69,4 +69,4 @@ Status includes:
 - step
 - token counters
 
-When spec workflow is active, review and clarification gates are phase-specific (for example: Requirements review pending, Design review pending, Tasks review pending) and `/spec status` prints a multi-line summary in chat.
+When spec workflow is active, review gates are phase-specific (for example: Requirements review pending, Design review pending, Tasks review pending) and `/spec status` prints a multi-line summary in chat.

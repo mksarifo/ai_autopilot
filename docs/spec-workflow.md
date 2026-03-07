@@ -23,20 +23,21 @@ All artifacts are workspace-scoped:
   requirements.md
   design.md
   tasks.md
+  tasks.json
   workflow.json
 ```
 
 ## Workflow Phases
 
 1. Clarification
-   - clarification questions are handled one-by-one in sequence
+   - orchestrator enhances the user prompt into an implementation-ready brief (no question loop)
 2. Requirements
 3. Design
 4. Tasks
-5. Ready-to-execute gate
+5. Ready-to-execute gate (interactive mode only)
 6. Execution loop
 
-Approvals are `Y/N` gated from the TUI.
+Interactive mode uses `Y/N` gates in the TUI. Autonomous mode advances automatically until completion or escalation.
 
 ## Artifact Rules
 
@@ -67,16 +68,22 @@ Required sections:
   - `[~]` in progress
   - `[x]` completed
 
+## `tasks.json`
+
+- authoritative execution graph for autonomous mode
+- stores dependencies, assigned role, write scope, verification steps, retries, evidence, and reopen reason
+- `tasks.md` remains the human-readable view
+
 ## Execution Mode
 
-Execution supports single-task and parallel-task batches with the editor agent:
+Execution supports single-task and parallel-task batches plus a verification loop:
 
-1. mark first pending task `[~]`
-2. if tasks include `[parallel:<group>]` (or `[p:<group>]`), eligible tasks in the same group can run in the same batch
-3. execute implementation for each selected task
-4. mark `[x]` on success
-5. retry up to configured attempt budget on failure
-6. stop on repeated failure with `last_error`
+1. mark ready task graph nodes in progress
+2. if tasks include `[parallel:<group>]` (or `[p:<group>]`), eligible non-overlapping tasks in the same group can run in the same batch
+3. execute implementation for each selected task with the assigned role
+4. run tester verification, reviewer quality review, and security review when relevant
+5. reopen failed tasks with bounded repair context
+6. stop on escalation when retry budget or policy is exhausted
 
 Parallel execution is bounded by:
 
@@ -88,17 +95,18 @@ Parallel execution is bounded by:
 `workflow.json` tracks:
 
 - current phase
-- approval waits
+- execution mode and autonomy state
 - selected feature/workspace
 - current task id
 - attempt counters
 - last error
+- latest findings and pending escalation
 
 Resume behavior is file-backed and deterministic.
 
 ## Review Gates in TUI
 
-Review prompts are phase-specific and explicit:
+Interactive review prompts remain phase-specific and explicit:
 
 - Clarification review is pending...
 - Requirements review is pending...

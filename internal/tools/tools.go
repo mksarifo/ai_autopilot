@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -83,11 +84,26 @@ func ResolvePath(repoRoot, rel string) (string, error) {
 		return "", errors.New("absolute paths are not allowed")
 	}
 
-	cleanRoot := filepath.Clean(repoRoot)
+	cleanRoot, err := filepath.Abs(repoRoot)
+	if err != nil {
+		return "", fmt.Errorf("resolve repo root: %w", err)
+	}
+	cleanRoot = filepath.Clean(cleanRoot)
 	cleanRel := filepath.Clean(rel)
 	full := filepath.Join(cleanRoot, cleanRel)
 
-	if full != cleanRoot && !strings.HasPrefix(full, cleanRoot+string(filepath.Separator)) {
+	if !pathWithinRoot(cleanRoot, full) {
+		return "", fmt.Errorf("path escapes repository root")
+	}
+	realRoot, err := canonicalRealPath(cleanRoot)
+	if err != nil {
+		return "", fmt.Errorf("resolve repo root symlinks: %w", err)
+	}
+	realTarget, err := canonicalRealPath(full)
+	if err != nil {
+		return "", fmt.Errorf("resolve path symlinks: %w", err)
+	}
+	if !pathWithinRoot(realRoot, realTarget) {
 		return "", fmt.Errorf("path escapes repository root")
 	}
 	return full, nil
@@ -96,17 +112,105 @@ func ResolvePath(repoRoot, rel string) (string, error) {
 // ToRepoRelative converts an absolute path under repoRoot into a slash-normalized
 // repository-relative path.
 func ToRepoRelative(repoRoot, absPath string) (string, error) {
-	cleanRoot := filepath.Clean(repoRoot)
-	cleanPath := filepath.Clean(absPath)
+	cleanRoot, err := filepath.Abs(repoRoot)
+	if err != nil {
+		return "", fmt.Errorf("resolve repo root: %w", err)
+	}
+	cleanRoot = filepath.Clean(cleanRoot)
+
+	cleanPath := strings.TrimSpace(absPath)
+	if cleanPath == "" {
+		return "", fmt.Errorf("path escapes repository root")
+	}
+	if filepath.IsAbs(cleanPath) {
+		cleanPath = filepath.Clean(cleanPath)
+	} else {
+		cleanPath = filepath.Join(cleanRoot, filepath.Clean(cleanPath))
+	}
+
+	realRoot, err := canonicalRealPath(cleanRoot)
+	if err != nil {
+		return "", fmt.Errorf("resolve repo root symlinks: %w", err)
+	}
+	realTarget, err := canonicalRealPath(cleanPath)
+	if err != nil {
+		return "", fmt.Errorf("resolve path symlinks: %w", err)
+	}
+	if !pathWithinRoot(realRoot, realTarget) {
+		return "", fmt.Errorf("path escapes repository root")
+	}
+
 	rel, err := filepath.Rel(cleanRoot, cleanPath)
 	if err != nil {
 		return "", fmt.Errorf("relative path: %w", err)
 	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	if !isRelativeEscape(rel) {
+		if rel == "." {
+			return ".", nil
+		}
+		return filepath.ToSlash(rel), nil
+	}
+
+	rel, err = filepath.Rel(realRoot, realTarget)
+	if err != nil {
+		return "", fmt.Errorf("relative path: %w", err)
+	}
+	if isRelativeEscape(rel) {
 		return "", fmt.Errorf("path escapes repository root")
 	}
 	if rel == "." {
 		return ".", nil
 	}
 	return filepath.ToSlash(rel), nil
+}
+
+func canonicalRealPath(path string) (string, error) {
+	path = filepath.Clean(path)
+	ancestor, err := deepestExistingAncestor(path)
+	if err != nil {
+		return "", err
+	}
+	realAncestor, err := filepath.EvalSymlinks(ancestor)
+	if err != nil {
+		return "", err
+	}
+	realAncestor = filepath.Clean(realAncestor)
+	if ancestor == path {
+		return realAncestor, nil
+	}
+	relSuffix, err := filepath.Rel(ancestor, path)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Clean(filepath.Join(realAncestor, relSuffix)), nil
+}
+
+func deepestExistingAncestor(path string) (string, error) {
+	current := filepath.Clean(path)
+	for {
+		if _, err := os.Lstat(current); err == nil {
+			return current, nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+
+		parent := filepath.Dir(current)
+		if parent == current {
+			return "", fmt.Errorf("no existing ancestor for path %q", path)
+		}
+		current = parent
+	}
+}
+
+func pathWithinRoot(root, path string) bool {
+	root = filepath.Clean(root)
+	path = filepath.Clean(path)
+	if root == path {
+		return true
+	}
+	return strings.HasPrefix(path, root+string(filepath.Separator))
+}
+
+func isRelativeEscape(rel string) bool {
+	return rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }

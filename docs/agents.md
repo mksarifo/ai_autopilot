@@ -5,14 +5,17 @@ Autopilot agents are declarative specs with no embedded execution logic.
 ## Built-In Agents
 
 - `orchestrator`
-  - coordinates work
-  - can inspect repo and delegate
-- `planner`
-  - planning/spec artifact generation
+  - owns mission progress, planning, routing, and delegation
+- `architect`
+  - system design, API design, and design artifact generation
 - `editor`
   - code/file modification workflows
-- `runner`
-  - bounded command execution workflows
+- `reviewer`
+  - read-only quality review and best-practice analysis
+- `security_analyst`
+  - read-only threat modeling and security review
+- `tester`
+  - bounded command execution and verification workflows
 
 ## Agent Spec Shape
 
@@ -58,4 +61,3 @@ Runtime tracks provider/model strikes per session and can skip flaky targets acc
 `delegate_agent` is available where allowlisted and policy allows.
 
 For workflow modes that require deterministic behavior (for example specific spec phases), delegation can be explicitly disabled at session level.
-

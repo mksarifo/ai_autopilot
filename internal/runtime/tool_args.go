@@ -494,8 +494,9 @@ func canonicalizeApplyPatchArgs(raw json.RawMessage) (json.RawMessage, error) {
 }
 
 var (
-	quotedPathPattern   = regexp.MustCompile(`["'` + "`" + `]([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.[A-Za-z0-9]{1,12})["'` + "`" + `]`)
-	unquotedPathPattern = regexp.MustCompile(`(?:^|[\s(])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.[A-Za-z0-9]{1,12})(?:$|[\s),.;:])`)
+	quotedPathPattern         = regexp.MustCompile(`["'` + "`" + `]([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.[A-Za-z][A-Za-z0-9]{0,11})["'` + "`" + `]`)
+	unquotedPathPattern       = regexp.MustCompile(`(?:^|[\s(])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.[A-Za-z][A-Za-z0-9]{0,11})(?:$|[\s),.;:])`)
+	standalonePathLikePattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.[A-Za-z][A-Za-z0-9]{0,11}$`)
 )
 
 func inferPathFromPrompt(prompt string) (string, bool) {
@@ -547,7 +548,7 @@ func inferStandalonePathPayload(payload string) string {
 	if strings.Contains(candidate, " ") {
 		return ""
 	}
-	if !(strings.Contains(candidate, "/") || strings.Contains(candidate, ".")) {
+	if !standalonePathLikePattern.MatchString(candidate) {
 		return ""
 	}
 	return normalizeCandidatePath(candidate)

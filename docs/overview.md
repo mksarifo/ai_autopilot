@@ -15,7 +15,7 @@ It focuses on deterministic tooling, strict protocol enforcement, and operationa
 ## Main Capabilities
 
 - Multi-agent orchestration:
-  - `orchestrator`, `planner`, `editor`, `runner`
+  - `orchestrator`, `architect`, `editor`, `reviewer`, `security_analyst`, `tester`
 - Provider abstraction and fallback routing:
   - OpenAI, OpenRouter, Ollama, Gemini, OpenAI-compatible providers
 - First-token timeout failover between model targets
@@ -30,9 +30,9 @@ It focuses on deterministic tooling, strict protocol enforcement, and operationa
 - Diff preview and user confirmation before patch apply
 - Slash command UX for agent/workspace/control flows
 - Spec-driven workflow using `/spec`
-  - sequential clarification Q&A
-  - phase review gates
-  - optional parallel task batches with bounded worker caps
+  - clarification enhancement pass (no sequential Q&A)
+  - interactive review gates or autonomous execution mode
+  - persisted `tasks.json` task graph plus bounded parallel execution
 
 ## Architecture Snapshot
 
