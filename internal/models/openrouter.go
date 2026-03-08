@@ -6,10 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
+
+	"autopilot/internal/safeio"
 )
 
 // OpenRouterClient is a Client implementation for OpenRouter's chat completion API.
@@ -83,15 +84,15 @@ func (c *OpenRouterClient) Stream(ctx context.Context, req Request) (<-chan Stre
 		return nil, fmt.Errorf("openrouter request: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		defer resp.Body.Close()
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
+		defer safeio.Close(resp.Body)
+		msg := safeio.ReadAllLimitBestEffort(resp.Body, 16*1024)
 		return nil, fmt.Errorf("openrouter returned %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
 
 	events := make(chan StreamEvent)
 	go func() {
 		defer close(events)
-		defer resp.Body.Close()
+		defer safeio.Close(resp.Body)
 
 		scanner := bufio.NewScanner(resp.Body)
 		scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)

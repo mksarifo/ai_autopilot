@@ -8,6 +8,8 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+
+	"autopilot/internal/safeio"
 )
 
 // Package repo handles project root detection and repository-scoped helpers.
@@ -95,7 +97,7 @@ func LoadIgnoreMatcher(repoRoot string) (*IgnoreMatcher, error) {
 		}
 		return nil, fmt.Errorf("open .gitignore: %w", err)
 	}
-	defer file.Close()
+	defer safeio.Close(file)
 
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {

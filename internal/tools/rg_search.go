@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"autopilot/internal/repo"
+	"autopilot/internal/safeio"
 )
 
 // RgSearchArgs are the structured arguments for the rg_search tool.
@@ -223,9 +224,15 @@ func (t *RgSearchTool) portableSearch(ctx context.Context, repoRoot string, args
 				return nil
 			}
 			if args.Glob != "" {
-				match, _ := filepath.Match(args.Glob, relPath)
+				match, globErr := filepath.Match(args.Glob, relPath)
+				if globErr != nil {
+					match = false
+				}
 				if !match {
-					match, _ = filepath.Match(args.Glob, filepath.Base(relPath))
+					baseMatch, baseErr := filepath.Match(args.Glob, filepath.Base(relPath))
+					if baseErr == nil {
+						match = baseMatch
+					}
 				}
 				if !match {
 					return nil
@@ -238,7 +245,7 @@ func (t *RgSearchTool) portableSearch(ctx context.Context, repoRoot string, args
 			if err != nil {
 				return nil
 			}
-			defer f.Close()
+			defer safeio.Close(f)
 			sc := bufio.NewScanner(f)
 			sc.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
 			lineNum := 0
@@ -280,7 +287,7 @@ func isBinaryFile(path string) bool {
 	if err != nil {
 		return false
 	}
-	defer f.Close()
+	defer safeio.Close(f)
 	buf := make([]byte, 8192)
 	n, err := f.Read(buf)
 	if err != nil && !errors.Is(err, io.EOF) {
@@ -341,11 +348,4 @@ func parseRipgrepJSONLine(line []byte, out *RgSearchResult) error {
 		Text:   strings.TrimRight(ev.Data.Lines.Text, "\n"),
 	})
 	return nil
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }

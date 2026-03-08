@@ -6,10 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
+
+	"autopilot/internal/safeio"
 )
 
 // OpenAIClient is a Client implementation for OpenAI's chat completion API.
@@ -165,7 +166,7 @@ func (c *OpenAIClient) streamChatCompletions(ctx context.Context, req Request) (
 	events := make(chan StreamEvent)
 	go func() {
 		defer close(events)
-		defer resp.Body.Close()
+		defer safeio.Close(resp.Body)
 
 		scanner := bufio.NewScanner(resp.Body)
 		scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
@@ -243,7 +244,7 @@ func (c *OpenAIClient) streamResponses(ctx context.Context, req Request) (<-chan
 	events := make(chan StreamEvent)
 	go func() {
 		defer close(events)
-		defer resp.Body.Close()
+		defer safeio.Close(resp.Body)
 
 		scanner := bufio.NewScanner(resp.Body)
 		scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
@@ -342,8 +343,8 @@ func (c *OpenAIClient) postJSON(ctx context.Context, path string, body []byte) (
 }
 
 func (c *OpenAIClient) httpStatusError(resp *http.Response) error {
-	defer resp.Body.Close()
-	msg, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
+	defer safeio.Close(resp.Body)
+	msg := safeio.ReadAllLimitBestEffort(resp.Body, 16*1024)
 	return fmt.Errorf("%s returned %d: %s", c.provider, resp.StatusCode, strings.TrimSpace(string(msg)))
 }
 

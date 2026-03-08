@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+
+	"autopilot/internal/safeio"
 )
 
 // ReadFileArgs are the structured arguments for the read_file tool.
@@ -73,7 +75,7 @@ func (t *ReadFileTool) Call(ctx context.Context, repoRoot string, rawArgs json.R
 	if err != nil {
 		return nil, fmt.Errorf("open file: %w", err)
 	}
-	defer f.Close()
+	defer safeio.Close(f)
 
 	result := ReadFileResult{
 		Path:   args.Path,

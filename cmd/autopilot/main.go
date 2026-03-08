@@ -19,6 +19,7 @@ import (
 	"autopilot/internal/models"
 	"autopilot/internal/repo"
 	"autopilot/internal/runtime"
+	"autopilot/internal/safeio"
 	"autopilot/internal/specflow"
 	"autopilot/internal/tools"
 	"autopilot/internal/tui"
@@ -50,7 +51,7 @@ func main() {
 	if err != nil {
 		fatalf("failed to initialize file logger: %v", err)
 	}
-	defer logFile.Close()
+	defer safeio.Close(logFile)
 	appLogger = logger
 	appLoggerAlsoStderr = cfg.Logging.AlsoStderr
 	appLogger.Infow(
@@ -272,7 +273,7 @@ func setupLogger(repoRoot string, cfg *config.Config) (*logging.Logger, *os.File
 	}
 	level, err := logging.ParseLevel(cfg.Logging.Level)
 	if err != nil {
-		_ = logFile.Close()
+		safeio.Close(logFile)
 		return nil, nil, "", err
 	}
 	var sink io.Writer = logFile
@@ -423,7 +424,7 @@ func probeProviderEndpoint(ctx context.Context, baseURL, path, apiKey, authMode 
 	if err != nil {
 		return false, trimProbeError(err.Error())
 	}
-	defer resp.Body.Close()
+	defer safeio.Close(resp.Body)
 
 	switch resp.StatusCode {
 	case http.StatusOK:

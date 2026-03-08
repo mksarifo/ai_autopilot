@@ -10,6 +10,7 @@ import (
 
 	"autopilot/internal/agents"
 	"autopilot/internal/logging"
+	"autopilot/internal/safeio"
 
 	"gopkg.in/yaml.v3"
 )
@@ -196,7 +197,7 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open config: %w", err)
 	}
-	defer f.Close()
+	defer safeio.Close(f)
 
 	cfg := Default()
 	dec := yaml.NewDecoder(f)
