@@ -1,63 +1,103 @@
 # Agents and Routing
 
-Autopilot agents are declarative specs with no embedded execution logic.
+Autopilot agents are declarative specs. Runtime decides how to execute them; the specs only define role behavior, tool access, and model preferences.
 
-## Built-In Agents
+## Built-In Roles
 
-- `orchestrator`
-  - owns mission progress, planning, routing, and delegation
-- `architect`
-  - system design, API design, and design artifact generation
-- `editor`
-  - code/file modification workflows
-- `reviewer`
-  - read-only quality review and best-practice analysis
-- `security_analyst`
-  - read-only threat modeling and security review
-- `tester`
-  - bounded command execution and verification workflows
+### `orchestrator`
+
+- owns mission progress, planning, routing, retries, and completion decisions
+- delegates specialized work to other roles
+- does not write files or run commands directly by default
+- default tools:
+  - `project_tree`
+  - `rg_search`
+  - `read_file`
+  - `delegate_agent`
+
+### `architect`
+
+- produces design artifacts, interfaces, and implementation constraints
+- may write spec documents and selected code artifacts when assigned
+- default tools:
+  - `project_tree`
+  - `rg_search`
+  - `read_file`
+  - `write_file`
+  - `apply_patch`
+
+### `editor`
+
+- performs code edits and debugging
+- default write-capable implementation role
+- default tools:
+  - `project_tree`
+  - `rg_search`
+  - `read_file`
+  - `write_file`
+  - `apply_patch`
+
+### `reviewer`
+
+- quality and maintainability review
+- read-only by default
+- returns findings and approve/reopen decisions
+
+### `security_analyst`
+
+- threat modeling and security review
+- read-only by default
+- returns security findings and approve/reopen decisions
+
+### `tester`
+
+- verification and test execution
+- command-execution role by default
+- default tools:
+  - `run_cmd`
 
 ## Agent Spec Shape
 
-Each spec includes:
+Each agent spec includes:
 
 - `id`
 - `system_prompt`
 - `allowed_tools`
-- `model_chain` (optional)
+- `model_chain`
 - `max_steps`
 - `step_timeout`
 
-## Per-Agent Model Chain
+## Model Resolution
 
-Model resolution policy:
+For each session:
 
-1. Use `agents.<id>.model_chain` when non-empty.
-2. Else use `models.default_chain`.
-3. Fail if effective chain is empty.
+1. use `agents.<id>.model_chain` if set
+2. otherwise use `models.default_chain`
+3. route through the ordered chain until a target emits content
 
-## Router Behavior
+## Routing Behavior
 
-Given an ordered model chain:
+Runtime tracks target failures during the session:
 
-1. Try targets in order.
-2. For each target, start stream.
-3. Enforce first-token timeout.
-4. First target that emits content wins.
-5. Aggregate errors if all targets fail.
-
-No hidden fallback outside configured chains.
-
-## Reliability Policy
-
-Runtime tracks provider/model strikes per session and can skip flaky targets according to config:
-
-- no content
 - protocol-invalid output
-- other target-level reliability failures
+- timeouts
+- no-content responses
+- provider request failures
+
+Once a target exceeds the per-session strike limit, runtime skips it for the rest of that session.
 
 ## Delegation
 
-`delegate_agent` is available where allowlisted and policy allows.
+Delegation is explicit through `delegate_agent`.
 
-For workflow modes that require deterministic behavior (for example specific spec phases), delegation can be explicitly disabled at session level.
+Current role model:
+
+- `orchestrator` delegates
+- subordinate roles mainly execute bounded work and report back
+- specflow can disable delegation for deterministic document-generation phases
+
+## Practical Notes
+
+- give `tester` the smallest possible `run_cmd`-compatible chain
+- keep `reviewer` and `security_analyst` read-only unless you have a strong reason otherwise
+- avoid giving `orchestrator` file-write or shell-write powers unless you deliberately want it to bypass role separation

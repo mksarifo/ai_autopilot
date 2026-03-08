@@ -1,66 +1,67 @@
 # Autopilot Overview
 
-Autopilot is a production-oriented, repo-scoped, multi-agent coding CLI with a terminal UI.
+Autopilot is a repo-scoped multi-agent coding runtime with a mission-control terminal UI and an autonomous spec workflow.
 
-It focuses on deterministic tooling, strict protocol enforcement, and operational safety while keeping the architecture modular.
+It is built for long-running repository work where you need:
 
-## Core Value Proposition
+- deterministic tools instead of free-form shell access
+- explicit agent roles instead of one general-purpose assistant
+- persistent workflow state and resume support
+- live operational visibility while work is running
 
-- Use specialized agents for different responsibilities.
-- Keep model/provider choice configurable per agent.
-- Enforce structured JSON tool-calling, not free-form automation.
-- Keep all file and command operations sandboxed to repository scope.
-- Provide a responsive Bubble Tea interface with tool and diff visibility.
+## Core Model
+
+Autopilot separates concerns across:
+
+- `orchestrator`
+- `architect`
+- `editor`
+- `reviewer`
+- `security_analyst`
+- `tester`
+
+Each role is a declarative agent spec with:
+
+- a system prompt
+- allowed tools
+- model chain
+- max steps
+- per-step timeout
 
 ## Main Capabilities
 
-- Multi-agent orchestration:
-  - `orchestrator`, `architect`, `editor`, `reviewer`, `security_analyst`, `tester`
-- Provider abstraction and fallback routing:
-  - OpenAI, OpenRouter, Ollama, Gemini, OpenAI-compatible providers
-- First-token timeout failover between model targets
-- Strict envelope protocol for `final` and `tool_call`
-- Safe tools:
-  - `project_tree`
-  - `rg_search`
-  - `read_file`
-  - `write_file`
-  - `apply_patch`
-  - `run_cmd`
-- Diff preview and user confirmation before patch apply
-- Slash command UX for agent/workspace/control flows
-- Spec-driven workflow using `/spec`
-  - clarification enhancement pass (no sequential Q&A)
-  - interactive review gates or autonomous execution mode
-  - persisted `tasks.json` task graph plus bounded parallel execution
+- provider-agnostic model routing with ordered fallback
+- strict JSON envelope protocol for `final` and `tool_call`
+- repo-scoped deterministic tools
+- autonomous `/spec` workflow with `tasks.json`
+- mission telemetry surfaced directly into the TUI
+- workflow persistence via `workflow.json`
 
-## Architecture Snapshot
+## Safety Model
 
-```text
-cmd/autopilot/main.go
-internal/
-  agents/     # declarative specs
-  config/     # YAML config + defaults + validation
-  logging/    # leveled file logging
-  models/     # provider clients + router
-  repo/       # repo root + ignore matcher
-  runtime/    # orchestration + protocol + tool loop
-  specflow/   # /spec state machine + persistence
-  tools/      # deterministic tool implementations
-  tui/        # Bubble Tea presentation layer
-```
+Safety is layered:
 
-## Design Principles
+- tool allowlists per agent
+- repo-root path resolution
+- symlink-safe path validation
+- workflow write scopes for bounded task execution
+- confirmation gates for sensitive operations such as `run_cmd`
+- repeated-tool and repeated-delegation loop guards
 
-- Keep business logic out of TUI.
-- Keep tools deterministic and structured.
-- Keep runtime strict on protocol and guardrails.
-- Keep fallback behavior explicit and configured.
-- Keep state reproducible and file-backed where needed.
+## What Changed Recently
+
+The current implementation differs from the older docs and screenshots in a few important ways:
+
+- the TUI is a mission-control dashboard, not a simple tools/diff/chat shell
+- autonomous specflow uses `tasks.json` as the execution source of truth
+- verification happens after implementation completes, not after every batch
+- the default role set is `orchestrator`, `architect`, `editor`, `reviewer`, `security_analyst`, `tester`
 
 ## Next Reading
 
 - [Getting Started](#/getting-started)
 - [Configuration](#/configuration)
-- [Tools and Safety](#/tools)
+- [Agents and Routing](#/agents)
 - [Spec Workflow](#/spec-workflow)
+- [TUI and Commands](#/tui)
+- [Tools and Safety](#/tools)

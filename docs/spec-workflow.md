@@ -1,14 +1,11 @@
 # Spec Workflow (`/spec`)
 
-Autopilot includes a spec-driven workflow controller for structured project execution.
+Autopilot includes a file-backed specflow controller for structured delivery.
 
-## Triggering
+## Supported Commands
 
 - `/spec`
-  - arms spec mode
-  - next natural prompt starts workflow
 - `/spec <prompt>`
-  - starts immediately
 - `/spec status`
 - `/spec stop`
 - `/spec resume`
@@ -27,26 +24,35 @@ All artifacts are workspace-scoped:
   workflow.json
 ```
 
-## Workflow Phases
+## Phases
 
-1. Clarification
-   - orchestrator enhances the user prompt into an implementation-ready brief (no question loop)
-2. Requirements
-3. Design
-4. Tasks
-5. Ready-to-execute gate (interactive mode only)
-6. Execution loop
+1. `clarification`
+2. `requirements`
+3. `design`
+4. `tasks`
+5. `executing`
+6. `completed`
 
-Interactive mode uses `Y/N` gates in the TUI. Autonomous mode advances automatically until completion or escalation.
+Interactive mode may pause between document phases. Autonomous mode advances until completion or escalation.
 
-## Artifact Rules
+## Clarification
 
-## `requirements.md`
+Clarification is enhancement-only now:
 
-- heading and section structure enforced
-- user stories + EARS-style acceptance criteria
+- orchestrator expands the user prompt into an implementation-ready brief
+- there is no sequential clarification Q/A loop
+- the orchestrator also proposes a short feature slug
 
-## `design.md`
+## Generated Artifacts
+
+### `requirements.md`
+
+- starts with `# Requirements Document`
+- includes introduction and requirements sections
+- enforces numbered requirement sections
+- includes user stories and EARS-style acceptance criteria
+
+### `design.md`
 
 Required sections:
 
@@ -57,60 +63,84 @@ Required sections:
 - Error Handling
 - Testing Strategy
 
-## `tasks.md`
+### `tasks.md`
 
-- numbered checkbox plan
-- max two hierarchy levels
-- coding tasks only
-- requirements references per task
-- runtime markers:
-  - `[ ]` not started
+Human-readable implementation plan:
+
+- starts with `# Implementation Plan`
+- numbered checkbox tasks
+- max two levels: `1`, `1.1`
+- implementation detail bullets per task
+- `_Requirements: ..._` line per task
+- `[parallel:<group>]` tags for independent work
+- task markers:
+  - `[ ]` pending
   - `[~]` in progress
-  - `[x]` completed
+  - `[x]` done
 
-## `tasks.json`
+### `tasks.json`
 
-- authoritative execution graph for autonomous mode
-- stores dependencies, assigned role, write scope, verification steps, retries, evidence, and reopen reason
-- `tasks.md` remains the human-readable view
+Machine-owned execution graph:
 
-## Execution Mode
+- task id and title
+- dependencies
+- write scope
+- assigned role
+- verification steps
+- retries
+- evidence
+- reopen reason
+- security review relevance
 
-Execution supports single-task and parallel-task batches plus a verification loop:
+`tasks.json` is authoritative for autonomous execution. `tasks.md` is the rendered operator view.
 
-1. mark ready task graph nodes in progress
-2. if tasks include `[parallel:<group>]` (or `[p:<group>]`), eligible non-overlapping tasks in the same group can run in the same batch
-3. execute implementation for each selected task with the assigned role
-4. run tester verification, reviewer quality review, and security review when relevant
-5. reopen failed tasks with bounded repair context
-6. stop on escalation when retry budget or policy is exhausted
+## Autonomous Execution Model
 
-Parallel execution is bounded by:
+Autonomous execution now works in two major stages.
 
-- controller worker cap
-- per-agent spawn limits (`runtime.agent_parallel_spawns`)
+### Stage 1: Implementation
 
-## State Persistence
+1. derive the next ready batch from `tasks.json`
+2. assign the task to the declared role, usually `editor` or `architect`
+3. enforce task write scope while the role runs
+4. mark successful tasks `done`
+5. reopen or block failed tasks according to retry budget
 
-`workflow.json` tracks:
+### Stage 2: Final Verification
 
-- current phase
-- execution mode and autonomy state
-- selected feature/workspace
-- current task id
-- attempt counters
-- last error
-- latest findings and pending escalation
+After all tasks are implemented:
 
-Resume behavior is file-backed and deterministic.
+1. `tester` verifies tasks
+2. `reviewer` performs quality review
+3. `security_analyst` reviews security-relevant tasks
+4. failed tasks are reopened for another implementation cycle
 
-## Review Gates in TUI
+This is intentionally different from the earlier batch-by-batch verification design.
 
-Interactive review prompts remain phase-specific and explicit:
+## Resume Behavior
 
-- Clarification review is pending...
-- Requirements review is pending...
-- Design review is pending...
-- Tasks review is pending...
+`/spec resume` can recover:
 
-`/spec status` renders a readable multi-line summary including feature, phase, gate, current task, and last error.
+- interrupted document generation
+- interrupted autonomous task runs
+- transient provider failures
+
+If the workflow is blocked on a non-transient escalation, resume will surface the stop condition without progressing further.
+
+## Escalations
+
+Autonomous mode stops and records an escalation when:
+
+- a task exhausts retry budget
+- the task graph becomes blocked
+- provider/model failures remain unresolved
+- another hard stop condition is reached by policy
+
+Escalations are persisted in `workflow.json` and shown in the TUI mission panel.
+
+## Status Surfaces
+
+- `workflow.json` stores current phase, autonomy state, current task, findings, escalation, and last error
+- `tasks.md` shows task checkbox progress
+- `tasks.json` shows machine state
+- the TUI mission dashboard renders structured mission updates live

@@ -2,72 +2,99 @@
 
 ## Logging
 
-Autopilot writes structured logs to file (default: `autopilot.log`).
+Autopilot writes structured logs to `autopilot.log` by default.
 
-Configure with:
+Useful config:
 
 ```yaml
 logging:
   file: autopilot.log
-  level: info
+  level: debug
+  also_stderr: false
 ```
 
-Levels:
+Use `debug` when diagnosing provider, specflow, or TUI issues.
 
-- `debug`
-- `info`
-- `warn`
-- `error`
+## Startup Health
 
-## Startup Checks
+On launch, Autopilot performs provider health checks and records the result in logs and startup UI state.
 
-On launch, Autopilot performs provider health checks and reports degraded status when needed.
+This does not guarantee later model availability. It only confirms the provider looked reachable at startup.
 
 ## Common Issues
 
-## All models unavailable
+### All models failed
 
 Check:
 
-- provider enabled flags
-- API key env vars
-- base URLs
+- API keys
+- provider base URLs
+- current model IDs
 - network reachability
-- first-token timeout values
+- `runtime.first_token_timeout`
 
-## Tool blocked or not allowed
+If you see frequent document-generation failures on long prompts, increase `first_token_timeout`.
 
-Check:
+### `document generation failed`
 
-- current agent allowlist
-- tool registration at startup
-- runtime safety policies
+Common causes:
 
-## `rg` not installed
+- provider timeouts
+- protocol-invalid model output
+- document validator rejection
 
-`rg_search` falls back to a portable in-process search path if ripgrep is unavailable.
-Install ripgrep for better performance on large repositories.
+Look at `spec_doc_generation_attempt`, `spec_doc_generated`, `spec_doc_validation_error`, and `spec_failed` in the log.
 
-## `run_cmd` rejected
+### `run_loop: model finalized without successful write operations`
 
-Command prefix must match configured allowlist exactly.
+The model produced a final response without performing the required `write_file` or edit tool call. This is usually prompt/protocol drift, not a tool failure.
 
-## `apply_patch` failures
+### `exhausted retry budget`
+
+This usually means one task kept failing in a deterministic way:
+
+- bad write scope
+- repeated malformed patch
+- blocked command
+- provider instability during the same task
+
+Inspect the task id and the immediately preceding `autonomous_task_attempt_failed` entries.
+
+### `write blocked by workflow path scope`
+
+The current autonomous task is trying to edit outside its allowed write scope. Check the relevant task node in `tasks.json` and the editor prompt for that task.
+
+### `apply_patch` failures
 
 Typical causes:
 
-- empty diff
-- invalid unified diff format
-- context mismatch vs current file contents
+- malformed unified diff
+- context mismatch with current file
+- missing file headers
 
-## Delegation loops
+Runtime can recover some malformed payloads, but not all of them.
 
-Runtime includes delegation and repeated-tool-error loop guards. If triggered, inspect the prompt and recent tool history in logs.
+### `run_cmd` rejected
+
+The command prefix did not match the configured allowlist, or the active role was not permitted to run commands.
+
+### Slash dropdown or TUI oddities
+
+If behavior changed after code updates, restart the app. The TUI is not hot-reloaded.
+
+## Resume Guidance
+
+Use `/spec resume` for:
+
+- interrupted document generation
+- interrupted autonomous execution
+- transient provider/connectivity issues
+
+If the workflow is stopped on a real escalation, resume will show the blocked state until the underlying issue is fixed.
 
 ## Operational Recommendations
 
-- Use per-agent model chains with at least two targets for resilience.
-- Keep `first_token_timeout` strict enough for failover.
-- Keep `default_step_timeout` bounded for responsiveness.
-- Keep `run_cmd` allowlist minimal.
-- Avoid committing local credentialed config files.
+- keep at least two model targets in important agent chains
+- keep `run_cmd` restricted to `tester` unless there is a strong reason not to
+- review local config for invalid or outdated model names
+- restart the app after changing config or updating binaries

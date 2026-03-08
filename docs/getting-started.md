@@ -3,79 +3,98 @@
 ## Prerequisites
 
 - Go 1.24+
-- `rg` (ripgrep) available in `PATH` (recommended; `rg_search` has a portable fallback if missing)
-- At least one model provider configured:
-  - Ollama (local)
+- `rg` available on `PATH` recommended
+- at least one configured provider:
   - OpenAI
   - OpenRouter
   - Gemini
-  - OpenAI-compatible providers (for example Wavespeed)
-
-Optional for docs local preview:
-
-- Python 3 (`python3 -m http.server`)
+  - Ollama
+  - OpenAI-compatible providers such as `wavespeed`
 
 ## Installation
 
-Clone the repo and initialize config:
-
 ```bash
-git clone <your-fork-or-repo-url> autopilot
+git clone <repo-url> autopilot
 cd autopilot
 cp autopilot.yaml.example autopilot.yaml
 ```
 
-Configure credentials via environment variables:
+Set credentials:
 
 ```bash
 export OPENAI_API_KEY="..."
 export OPENROUTER_API_KEY="..."
 export GEMINI_API_KEY="..."
-# Optional OpenAI-compatible provider
 export WAVESPEED_API_KEY="..."
 ```
 
-## Run Autopilot
+## Start the App
 
 ```bash
 go run ./cmd/autopilot
 ```
 
-Autopilot will:
+On startup Autopilot will:
 
-- detect repo root
-- load YAML config
-- initialize model clients/tools/runtime
-- start TUI
-- write logs to `autopilot.log` (default)
+- resolve repo root
+- load config
+- register model clients
+- register deterministic tools
+- start the TUI
+- write logs to `autopilot.log`
 
-## First Session
+## First Interactive Session
 
-1. Start with `/status`
-2. Choose workspace with `/workspace <path>` (or keep `.`)
-3. Switch agent if needed with `/agent <id>`
-4. Enter a prompt and press `Enter`
+1. Run `/status`
+2. Set the workspace with `/workspace <path>` if you do not want repo root
+3. Keep the default `orchestrator` agent or switch with `/agent <id>`
+4. Type a prompt and press `Enter`
 
-## Key Controls
+## First Autonomous Spec Session
 
-- `Enter`: submit prompt
-- `Ctrl+C`: quit
+Start a spec directly:
+
+```text
+/spec Build a Svelte todo app with Supabase auth and realtime sync
+```
+
+This will create a feature under:
+
+```text
+<workspace>/.autopilot/specs/<feature_name>/
+```
+
+Autonomous mode will then:
+
+- clarify the request
+- generate requirements
+- generate design
+- generate tasks
+- derive the task graph
+- execute implementation
+- run final verification
+
+If the workflow stops, use:
+
+```text
+/spec resume
+```
+
+## Useful Keys
+
+- `Enter`: submit input or insert selected slash command template
 - `/`: open slash command suggestions
-- `Y/N`: approve/reject pending confirmations
+- `Tab`: autocomplete selected slash command
+- `Esc`: close slash dropdown
+- `Ctrl+1` to `Ctrl+5`: focus dashboard modules
+- `Tab` / `Shift+Tab`: cycle dashboard focus
+- `PgUp` / `PgDn`: scroll focused panel
+- `Y` / `N`: approve or reject pending review/tool requests
+- `Ctrl+C`: quit
 
 ## Run Tests
 
 ```bash
 go test ./...
+go vet ./...
 ```
-
-## Local Docs Website
-
-```bash
-cd docs
-python3 -m http.server 8080
-```
-
-Open:
-
-- [http://localhost:8080](http://localhost:8080)

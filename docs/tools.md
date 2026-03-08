@@ -1,62 +1,94 @@
 # Tools and Safety
 
-Autopilot tools are deterministic, JSON-driven, and constrained to repo scope.
+Autopilot tools are deterministic, JSON-driven, and constrained to repository scope.
 
 ## Available Tools
 
-## `project_tree`
+### `project_tree`
 
-- lists files/directories
-- respects `.gitignore`
+- lists files and directories
+- respects ignore rules
 - bounded by depth and entry count
 
-## `rg_search`
+### `rg_search`
 
-- wraps ripgrep (`rg --json`)
-- automatically falls back to portable in-process search when `rg` is not installed
-- structured match output:
-  - file
-  - line
-  - column
-  - text
-- supports `glob`, `paths`, `max_results`
+- uses ripgrep when available
+- falls back to in-process search when `rg` is missing
+- returns structured matches with path, line, column, and text
 
-## `read_file`
+### `read_file`
 
-- reads file lines with `offset` + `limit`
-- enforces max line/byte boundaries
-- returns structured metadata (`total_lines`, `eof`)
+- reads file content by line window
+- returns metadata such as total lines and EOF state
 
-## `write_file`
+### `write_file`
 
-- writes content to a target path
-- supports `overwrite` and `create_dirs`
-- returns created/overwritten/unchanged flags
+- writes file content
+- supports `overwrite`
+- supports `create_dirs`
+- now respects `create_dirs=false` strictly
 
-## `apply_patch`
+### `apply_patch`
 
-- validates unified diff
-- returns preview hunks
-- preserves newline behavior on write
-- supports preview-only mode (`apply=false` or `dry_run=true`)
+- validates unified diffs
+- supports preview and apply paths
+- runtime includes recovery for some malformed model-generated diffs
 
-## `run_cmd`
+### `run_cmd`
 
-- executes command arrays only
+Canonical args shape:
+
+```json
+{
+  "command": ["go", "test", "./..."],
+  "dir": "sandbox",
+  "timeout_seconds": 20
+}
+```
+
 - command prefix must match allowlist
-- bounded timeout and output line limits
-- structured stdout/stderr line output
+- working directory is repo-relative
+- output is line-bounded
+- execution goes through a command-executor abstraction
 
 ## Safety Guarantees
 
-- all paths resolved under repo root
-- no absolute path traversal
-- tool allowlist enforced per agent
-- workflow-specific write scopes can further restrict writes (for example, spec doc generation path scopes)
-- sensitive tools can require explicit confirmation
-- patch apply requires confirmation unless policy overrides
+- repo-root path enforcement
+- symlink-safe path resolution
+- per-agent tool allowlists
+- task-level write scopes for autonomous execution
+- approval flow for sensitive tools
+- patch preview/approval flow when required
 
-## Tool Error Behavior
+## Path Safety
 
-Tool failures are surfaced as structured `tool_result` errors in-loop.
-Runtime loop guards prevent repeated identical tool failure loops from running indefinitely.
+File tools do more than simple lexical checks:
+
+- resolve paths under repo root
+- reject symlink escapes
+- block writes outside the allowed workflow scope
+
+This applies to:
+
+- `read_file`
+- `write_file`
+- `apply_patch`
+- `run_cmd` working directories
+
+## Runtime Recovery
+
+Runtime contains recovery and normalization for common model failures:
+
+- malformed `tool_call.args.json` wrappers
+- broken `apply_patch` payloads in some recoverable cases
+- repeated identical tool failure loop detection
+- `run_cmd` arg canonicalization
+
+The goal is to salvage common provider-constrained output without silently changing intent.
+
+## Operational Recommendations
+
+- keep `run_cmd_allowlist` narrow
+- give `run_cmd` only to roles that actually need it, usually `tester`
+- keep `project_tree` and `rg_search` available to read-mostly roles
+- use `write_file` for new files and `apply_patch` for existing-file edits
