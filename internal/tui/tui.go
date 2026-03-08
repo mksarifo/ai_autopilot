@@ -21,6 +21,7 @@ import (
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // Options configures the TUI behavior.
@@ -92,6 +93,7 @@ type model struct {
 	history            []models.Message
 	toolLines          []string
 	diffLines          []string
+	timelineEntries    []TimelineEntry
 	status             string
 	events             <-chan runtime.Event
 	cancel             context.CancelFunc
@@ -151,6 +153,17 @@ type model struct {
 	specCtl            *specflow.Controller
 	specState          specflow.State
 	lastSpecGateNotice string
+	missionView        MissionSnapshotView
+	taskGraphView      TaskGraphView
+	approvalTray       ApprovalTrayState
+	findingsView       FindingsView
+	escalationView     EscalationView
+	roleCards          map[string]RoleCardState
+	roleOrder          []string
+	missionScroll      int
+	timelineScroll     int
+	taskGraphScroll    int
+	reviewScroll       int
 }
 
 var spinnerFrames = []string{".  ", ".. ", "...", " ..", "  ."}
@@ -158,60 +171,56 @@ var spinnerFrames = []string{".  ", ".. ", "...", " ..", "  ."}
 const spinnerTick = 120 * time.Millisecond
 const maxHistoryMessages = 64
 
-const (
-	panelChat = iota
-	panelTools
-	panelDiff
-)
-
 var (
 	titleStyle = lipgloss.NewStyle().
 			Bold(true).
-			Foreground(lipgloss.AdaptiveColor{Light: "#0F172A", Dark: "#E2E8F0"})
+			Foreground(lipgloss.AdaptiveColor{Light: "#0F172A", Dark: "#F8FAFC"})
 	subtleStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.AdaptiveColor{Light: "#475569", Dark: "#94A3B8"})
+			Foreground(lipgloss.AdaptiveColor{Light: "#475569", Dark: "#8FA1BA"})
 	badgeNeutralStyle = lipgloss.NewStyle().
 				Bold(true).
 				Padding(0, 1).
-				Foreground(lipgloss.AdaptiveColor{Light: "#0F172A", Dark: "#E2E8F0"}).
-				Background(lipgloss.AdaptiveColor{Light: "#E2E8F0", Dark: "#334155"})
+				Foreground(lipgloss.AdaptiveColor{Light: "#122033", Dark: "#E2E8F0"}).
+				Background(lipgloss.AdaptiveColor{Light: "#E2E8F0", Dark: "#243244"})
 	badgeRunStyle = lipgloss.NewStyle().
 			Bold(true).
 			Padding(0, 1).
-			Foreground(lipgloss.AdaptiveColor{Light: "#052E16", Dark: "#052E16"}).
-			Background(lipgloss.AdaptiveColor{Light: "#86EFAC", Dark: "#86EFAC"})
+			Foreground(lipgloss.AdaptiveColor{Light: "#052E16", Dark: "#062A1C"}).
+			Background(lipgloss.AdaptiveColor{Light: "#86EFAC", Dark: "#6EE7B7"})
 	badgeWarnStyle = lipgloss.NewStyle().
 			Bold(true).
 			Padding(0, 1).
-			Foreground(lipgloss.AdaptiveColor{Light: "#7C2D12", Dark: "#7C2D12"}).
-			Background(lipgloss.AdaptiveColor{Light: "#FDBA74", Dark: "#FDBA74"})
+			Foreground(lipgloss.AdaptiveColor{Light: "#7C2D12", Dark: "#5F2A0A"}).
+			Background(lipgloss.AdaptiveColor{Light: "#FDBA74", Dark: "#FBBF24"})
 	badgeDangerStyle = lipgloss.NewStyle().
 				Bold(true).
 				Padding(0, 1).
-				Foreground(lipgloss.AdaptiveColor{Light: "#7F1D1D", Dark: "#7F1D1D"}).
-				Background(lipgloss.AdaptiveColor{Light: "#FCA5A5", Dark: "#FCA5A5"})
+				Foreground(lipgloss.AdaptiveColor{Light: "#7F1D1D", Dark: "#4C0519"}).
+				Background(lipgloss.AdaptiveColor{Light: "#FCA5A5", Dark: "#FB7185"})
 	badgeInfoStyle = lipgloss.NewStyle().
 			Bold(true).
 			Padding(0, 1).
-			Foreground(lipgloss.AdaptiveColor{Light: "#1E3A8A", Dark: "#1E3A8A"}).
-			Background(lipgloss.AdaptiveColor{Light: "#BFDBFE", Dark: "#BFDBFE"})
+			Foreground(lipgloss.AdaptiveColor{Light: "#1E3A8A", Dark: "#082F49"}).
+			Background(lipgloss.AdaptiveColor{Light: "#BFDBFE", Dark: "#7DD3FC"})
 	statusLabelStyle = lipgloss.NewStyle().
 				Bold(true).
-				Foreground(lipgloss.AdaptiveColor{Light: "#1D4ED8", Dark: "#60A5FA"})
+				Foreground(lipgloss.AdaptiveColor{Light: "#1D4ED8", Dark: "#7DD3FC"})
 	panelStyle = lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(lipgloss.AdaptiveColor{Light: "#CBD5E1", Dark: "#334155"}).
+			Background(lipgloss.AdaptiveColor{Light: "#F8FAFC", Dark: "#0F172A"}).
 			Padding(0, 1)
-	focusedPanelStyle = panelStyle.Copy().
-				BorderForeground(lipgloss.AdaptiveColor{Light: "#2563EB", Dark: "#60A5FA"})
+	focusedPanelStyle = panelStyle.
+				BorderForeground(lipgloss.AdaptiveColor{Light: "#0EA5E9", Dark: "#38BDF8"}).
+				Background(lipgloss.AdaptiveColor{Light: "#EFF6FF", Dark: "#111C2D"})
 	headerStyle = lipgloss.NewStyle().
 			Bold(true).
-			Foreground(lipgloss.AdaptiveColor{Light: "#0B1324", Dark: "#DDE7F5"})
+			Foreground(lipgloss.AdaptiveColor{Light: "#0B1324", Dark: "#E2E8F0"})
 	panelMetaStyle = lipgloss.NewStyle().
 			Foreground(lipgloss.AdaptiveColor{Light: "#64748B", Dark: "#94A3B8"})
 	highlightStyle = lipgloss.NewStyle().
 			Bold(true).
-			Foreground(lipgloss.AdaptiveColor{Light: "#1D4ED8", Dark: "#60A5FA"})
+			Foreground(lipgloss.AdaptiveColor{Light: "#0EA5E9", Dark: "#7DD3FC"})
 	diffAddedStyle = lipgloss.NewStyle().
 			Foreground(lipgloss.AdaptiveColor{Light: "#166534", Dark: "#4ADE80"})
 	diffRemovedStyle = lipgloss.NewStyle().
@@ -224,10 +233,12 @@ var (
 	dropdownStyle = lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(lipgloss.AdaptiveColor{Light: "#94A3B8", Dark: "#475569"}).
+			Background(lipgloss.AdaptiveColor{Light: "#FFFFFF", Dark: "#0F172A"}).
 			Padding(0, 1)
 	dropdownSelectedStyle = lipgloss.NewStyle().
+				Bold(true).
 				Foreground(lipgloss.AdaptiveColor{Light: "#0F172A", Dark: "#E2E8F0"}).
-				Background(lipgloss.AdaptiveColor{Light: "#DBEAFE", Dark: "#1E3A8A"})
+				Background(lipgloss.AdaptiveColor{Light: "#DBEAFE", Dark: "#1D4ED8"})
 )
 
 // Run starts Bubble Tea TUI.
@@ -275,7 +286,9 @@ func Run(rt *runtime.Runtime, opts Options) error {
 		agentIDs:              opts.AgentIDs,
 		specCtl:               opts.SpecController,
 	}
+	m.initDashboardState()
 	m.refreshSpecState()
+	m.hydrateMissionDashboard()
 	m.applyStartupHealth()
 	m.syncSpecGateNotice()
 
@@ -322,6 +335,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
+		inputWidth := msg.Width - lipgloss.Width("You> ") - 2
+		if inputWidth < 8 {
+			inputWidth = 8
+		}
+		m.input.Width = inputWidth
 		return m, nil
 
 	case tea.KeyMsg:
@@ -340,6 +358,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.appendTool(fmt.Sprintf("[%s:%s] approved", toolName, m.pendingConfirmID))
 				m.pendingConfirmID = ""
 				m.pendingConfirmTool = ""
+				m.syncApprovalTray()
 				m.input.SetValue("")
 				m.input.Placeholder = "Ask the agent..."
 				m.status = "Confirmation approved"
@@ -354,6 +373,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.appendTool(fmt.Sprintf("[%s:%s] rejected", toolName, m.pendingConfirmID))
 				m.pendingConfirmID = ""
 				m.pendingConfirmTool = ""
+				m.syncApprovalTray()
 				m.input.SetValue("")
 				m.input.Placeholder = "Ask the agent..."
 				m.status = "Confirmation rejected"
@@ -371,16 +391,16 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				if err := m.specCtl.Reject(m.workspaceRel); err != nil {
 					msg := "Error: " + err.Error()
-					m.messages = append(m.messages, chatMessage{Role: "system", Content: msg})
+					m.appendChatMessage(chatMessage{Role: "system", Content: msg})
 					m.status = "Spec reject failed"
 					return m, nil
 				}
 				m.refreshSpecState()
 				if m.specState.AwaitingStartConfirmation {
-					m.messages = append(m.messages, chatMessage{Role: "system", Content: "Spec execution remains paused. Use /spec resume or press Y to start."})
+					m.appendChatMessage(chatMessage{Role: "system", Content: "Spec execution remains paused. Use /spec resume or press Y to start."})
 					m.status = "Spec paused"
 				} else {
-					m.messages = append(m.messages, chatMessage{Role: "system", Content: "Spec review rejected. Provide feedback in your next prompt."})
+					m.appendChatMessage(chatMessage{Role: "system", Content: "Spec review rejected. Provide feedback in your next prompt."})
 					m.status = "Spec awaiting feedback"
 				}
 				return m, nil
@@ -406,23 +426,31 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		switch keyStr {
 		case "ctrl+1":
-			m.focusPanel = panelChat
+			m.focusPanel = moduleMission
 			m.status = "Focus: " + panelLabel(m.focusPanel)
 			return m, nil
 		case "ctrl+2":
-			m.focusPanel = panelTools
+			m.focusPanel = moduleTimeline
 			m.status = "Focus: " + panelLabel(m.focusPanel)
 			return m, nil
 		case "ctrl+3":
-			m.focusPanel = panelDiff
+			m.focusPanel = moduleTaskGraph
+			m.status = "Focus: " + panelLabel(m.focusPanel)
+			return m, nil
+		case "ctrl+4":
+			m.focusPanel = moduleReview
+			m.status = "Focus: " + panelLabel(m.focusPanel)
+			return m, nil
+		case "ctrl+5":
+			m.focusPanel = moduleChat
 			m.status = "Focus: " + panelLabel(m.focusPanel)
 			return m, nil
 		case "tab":
-			m.focusPanel = (m.focusPanel + 1) % 3
+			m.focusPanel = (m.focusPanel + 1) % 5
 			m.status = "Focus: " + panelLabel(m.focusPanel)
 			return m, nil
 		case "shift+tab":
-			m.focusPanel = (m.focusPanel + 2) % 3
+			m.focusPanel = (m.focusPanel + 4) % 5
 			m.status = "Focus: " + panelLabel(m.focusPanel)
 			return m, nil
 		case "pgup":
@@ -438,12 +466,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.resetFocusedScroll()
 			return m, nil
 		case "ctrl+l":
-			if m.focusPanel == panelTools {
-				m.toolLines = []string{"No tool activity yet."}
-				m.toolsScroll = 0
+			if m.focusPanel == moduleTimeline {
+				m.timelineEntries = nil
+				m.timelineScroll = 0
 				m.lastToolRaw = ""
 				m.lastToolCount = 0
-				m.status = "Tools cleared"
+				m.status = "Timeline cleared"
 				return m, nil
 			}
 		}
@@ -468,6 +496,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.appendTool(fmt.Sprintf("[%s:%s] approved (typed)", toolName, m.pendingConfirmID))
 					m.pendingConfirmID = ""
 					m.pendingConfirmTool = ""
+					m.syncApprovalTray()
 					m.input.SetValue("")
 					m.input.Placeholder = "Ask the agent..."
 					m.status = "Confirmation approved"
@@ -482,6 +511,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.appendTool(fmt.Sprintf("[%s:%s] rejected (typed)", toolName, m.pendingConfirmID))
 					m.pendingConfirmID = ""
 					m.pendingConfirmTool = ""
+					m.syncApprovalTray()
 					m.input.SetValue("")
 					m.input.Placeholder = "Ask the agent..."
 					m.status = "Confirmation rejected"
@@ -502,17 +532,17 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						}
 						if err := m.specCtl.Reject(m.workspaceRel); err != nil {
 							msg := "Error: " + err.Error()
-							m.messages = append(m.messages, chatMessage{Role: "system", Content: msg})
+							m.appendChatMessage(chatMessage{Role: "system", Content: msg})
 							m.status = "Spec reject failed"
 							return m, nil
 						}
 						m.input.SetValue("")
 						m.refreshSpecState()
 						if m.specState.AwaitingStartConfirmation {
-							m.messages = append(m.messages, chatMessage{Role: "system", Content: "Spec execution remains paused. Use /spec resume or press Y to start."})
+							m.appendChatMessage(chatMessage{Role: "system", Content: "Spec execution remains paused. Use /spec resume or press Y to start."})
 							m.status = "Spec paused"
 						} else {
-							m.messages = append(m.messages, chatMessage{Role: "system", Content: "Spec review rejected. Provide feedback in your next prompt."})
+							m.appendChatMessage(chatMessage{Role: "system", Content: "Spec review rejected. Provide feedback in your next prompt."})
 							m.status = "Spec awaiting feedback"
 						}
 						return m, nil
@@ -533,7 +563,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				m.slashError = fmt.Sprintf("Unknown command %q. Use /help.", firstToken(query))
 				m.status = "Command error"
-				m.messages = append(m.messages, chatMessage{Role: "system", Content: m.slashError})
+				m.appendChatMessage(chatMessage{Role: "system", Content: m.slashError})
 				return m, nil
 			}
 			m.refreshSpecState()
@@ -542,7 +572,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				case m.specInteractiveGatesEnabled() && m.specState.AwaitingApproval:
 					if m.running {
 						m.status = "Running"
-						m.messages = append(m.messages, chatMessage{
+						m.appendChatMessage(chatMessage{
 							Role:    "system",
 							Content: "A response is still running. Wait for completion before sending spec review feedback.",
 						})
@@ -557,7 +587,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				case m.specInteractiveGatesEnabled() && m.specState.AwaitingFeedback:
 					if m.running {
 						m.status = "Running"
-						m.messages = append(m.messages, chatMessage{
+						m.appendChatMessage(chatMessage{
 							Role:    "system",
 							Content: "A response is still running. Wait for completion before sending feedback.",
 						})
@@ -567,7 +597,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				case m.specState.Armed || m.specState.Phase == specflow.PhaseArmed:
 					if m.running {
 						m.status = "Running"
-						m.messages = append(m.messages, chatMessage{
+						m.appendChatMessage(chatMessage{
 							Role:    "system",
 							Content: "A response is still running. Wait for completion before starting spec mode.",
 						})
@@ -575,14 +605,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					}
 					return m, m.startSpecFromPrompt(query)
 				case m.specState.Phase == specflow.PhaseExecuting:
-					m.messages = append(m.messages, chatMessage{Role: "system", Content: "Spec execution is running. Wait for completion or use /spec stop."})
+					m.appendChatMessage(chatMessage{Role: "system", Content: "Spec execution is running. Wait for completion or use /spec stop."})
 					m.status = "Spec executing"
 					return m, nil
 				}
 			}
 			if m.running {
 				m.status = "Running"
-				m.messages = append(m.messages, chatMessage{
+				m.appendChatMessage(chatMessage{
 					Role:    "system",
 					Content: "A response is still running. Wait for completion before sending the next prompt.",
 				})
@@ -629,6 +659,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if m.modelProvider != "" && m.modelName != "" {
 				m.appendTool(fmt.Sprintf("model: %s/%s (step %d)", m.modelProvider, m.modelName, m.modelStep))
+				m.addRuntimeTimeline("model", fallbackAgent(ev.AgentID, m.opts.DefaultAgentID), "Model target selected", fmt.Sprintf("%s/%s step %d", m.modelProvider, m.modelName, m.modelStep), "info")
 			}
 
 		case runtime.EventTypeSession:
@@ -653,16 +684,22 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if active := formatActiveAgents(m.activeSessionsByAgent); active != "" {
 				m.appendTool("parallel active: " + active)
 			}
+			action := strings.TrimSpace(ev.SessionAction)
+			if action != "" {
+				m.addRuntimeTimeline("session", agentID, fmt.Sprintf("Session %s", action), "", "run")
+			}
 
 		case runtime.EventTypeEnvelope:
 			if ev.Envelope != nil {
 				if ev.Envelope.ToolCall != nil {
 					m.recordToolCall(fallbackAgent(ev.AgentID, m.opts.DefaultAgentID), ev.Envelope.ToolCall)
 					m.appendTool(fmt.Sprintf("[%s] tool_call %s (%s)", fallbackAgent(ev.AgentID, m.opts.DefaultAgentID), ev.Envelope.ToolCall.Name, ev.Envelope.ToolCall.ID))
+					m.addRuntimeTimeline("tool_call", fallbackAgent(ev.AgentID, m.opts.DefaultAgentID), "Tool started: "+ev.Envelope.ToolCall.Name, ev.Envelope.ToolCall.ID, "run")
 				}
 				if ev.Envelope.ToolResult != nil {
 					m.recordToolResult(fallbackAgent(ev.AgentID, m.opts.DefaultAgentID), ev.Envelope.ToolResult)
 					m.appendTool(fmt.Sprintf("[%s] tool_result %s (%s)", fallbackAgent(ev.AgentID, m.opts.DefaultAgentID), ev.Envelope.ToolResult.Name, ev.Envelope.ToolResult.ID))
+					m.addRuntimeTimeline("tool_result", fallbackAgent(ev.AgentID, m.opts.DefaultAgentID), "Tool finished: "+ev.Envelope.ToolResult.Name, ev.Envelope.ToolResult.ID, "info")
 				}
 				if ev.Envelope.Final != nil {
 					idx := m.ensureStreamMessage()
@@ -682,11 +719,24 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.loaderHint = "running tool " + toolName
 			}
 			m.appendTool(fmt.Sprintf("[%s] running %s", fallbackAgent(ev.AgentID, m.opts.DefaultAgentID), ev.ToolName))
+			m.addRuntimeTimeline("tool", fallbackAgent(ev.AgentID, m.opts.DefaultAgentID), "Running tool "+toolName, "", "run")
+
+		case runtime.EventTypeMission:
+			if ev.Mission != nil {
+				m.applyMissionUpdate(*ev.Mission)
+				if strings.TrimSpace(ev.Mission.Summary) != "" {
+					m.loaderHint = strings.TrimSpace(ev.Mission.Summary)
+				}
+				if strings.TrimSpace(ev.Mission.ActiveAgent) != "" {
+					m.currentRunAgent = strings.TrimSpace(ev.Mission.ActiveAgent)
+				}
+				m.status = fallbackText(strings.TrimSpace(ev.Mission.Summary), m.status)
+			}
 
 		case runtime.EventTypePatchPreview:
 			m.loaderHint = "awaiting patch confirmation"
-			m.focusPanel = panelDiff
-			m.diffScroll = 0
+			m.focusPanel = moduleReview
+			m.reviewScroll = 0
 			m.diffLines = formatPatchPreviewLines(ev.PatchPreview)
 			if len(m.diffLines) == 0 {
 				m.diffLines = []string{"No diff preview."}
@@ -699,8 +749,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}, m.diffLines...)
 				m.pendingConfirmID = ""
 				m.pendingConfirmTool = ""
+				m.syncApprovalTray()
 				m.status = fmt.Sprintf("Patch %s auto-approved (workspace policy)", ev.PatchID)
 				m.appendTool(fmt.Sprintf("[patch:%s] auto-approved by workspace change policy", ev.PatchID))
+				m.addRuntimeTimeline("patch_preview", fallbackAgent(ev.AgentID, m.opts.DefaultAgentID), "Patch auto-approved", ev.PatchID, "info")
 				break
 			}
 			m.pendingConfirmID = ev.PatchID
@@ -713,7 +765,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.input.Placeholder = "Patch confirmation pending: press y or n"
 			if ev.PatchPreview != nil {
 				m.appendTool(fmt.Sprintf("[%s] patch confirmation required: %s", fallbackAgent(ev.AgentID, m.opts.DefaultAgentID), ev.PatchID))
+				m.addRuntimeTimeline("patch_preview", fallbackAgent(ev.AgentID, m.opts.DefaultAgentID), "Patch approval required", ev.PatchID, "warn")
 			}
+			m.syncApprovalTray()
 
 		case runtime.EventTypeToolConfirm:
 			m.loaderHint = "awaiting tool confirmation"
@@ -725,10 +779,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.status = fmt.Sprintf("%s %s pending (y/n)", m.pendingConfirmTool, m.pendingConfirmID)
 			m.input.Placeholder = "Sensitive tool confirmation pending: press y or n"
 			m.appendTool(fmt.Sprintf("[%s] confirmation requested: %s", fallbackAgent(ev.AgentID, m.opts.DefaultAgentID), ev.Message))
+			m.addRuntimeTimeline("tool_confirm", fallbackAgent(ev.AgentID, m.opts.DefaultAgentID), "Sensitive tool approval required", strings.TrimSpace(ev.Message), "warn")
+			m.syncApprovalTray()
 
 		case runtime.EventTypeAgentSwitch:
 			m.recordAgentSwitch(ev.Message)
 			m.appendTool("switch: " + ev.Message)
+			m.addRuntimeTimeline("agent_switch", fallbackAgent(ev.AgentID, m.opts.DefaultAgentID), "Delegated to "+fallbackAgent(ev.AgentID, m.opts.DefaultAgentID), ev.Message, "info")
 
 		case runtime.EventTypeStatus:
 			statusHint := strings.TrimSpace(ev.Message)
@@ -737,7 +794,15 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.maybeMarkToolErrorFromStatus(fallbackAgent(ev.AgentID, m.opts.DefaultAgentID), ev.Message)
 			m.appendTool("status: " + ev.Message)
-			if strings.HasPrefix(strings.TrimSpace(ev.Message), "[spec ") {
+			isSpecStatus := strings.HasPrefix(strings.TrimSpace(ev.Message), "[spec ")
+			if !isSpecStatus {
+				level := "neutral"
+				if strings.Contains(strings.ToLower(statusHint), "failed") || strings.Contains(strings.ToLower(statusHint), "error") {
+					level = "danger"
+				}
+				m.addRuntimeTimeline("status", fallbackAgent(ev.AgentID, m.opts.DefaultAgentID), statusHint, "", level)
+			}
+			if isSpecStatus {
 				if strings.Contains(strings.ToLower(statusHint), "feedback applied to") {
 					short := compactSpecStatus(statusHint)
 					if short != "" {
@@ -745,8 +810,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						m.loaderHint = short
 					}
 				}
-				m.messages = append(m.messages, chatMessage{Role: "system", Content: ev.Message})
-				m.syncSpecGateNotice()
+				if m.specState.ExecutionMode != specflow.ExecutionModeAutonomous {
+					m.appendChatMessage(chatMessage{Role: "system", Content: ev.Message})
+					m.syncSpecGateNotice()
+				}
 			}
 
 		case runtime.EventTypeError:
@@ -760,13 +827,15 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.pushHistory(models.Message{Role: models.RoleUser, Content: m.pendingUser})
 			}
 			errMsg := presentableError(ev.Err)
-			m.messages = append(m.messages, chatMessage{Role: "system", Content: "Error: " + errMsg})
+			m.appendChatMessage(chatMessage{Role: "system", Content: "Error: " + errMsg})
 			m.pushHistory(models.Message{Role: models.RoleAssistant, Content: "Error: " + errMsg})
 			m.appendTool("error: " + errMsg)
+			m.addRuntimeTimeline("error", fallbackAgent(ev.AgentID, m.opts.DefaultAgentID), "Run failed", errMsg, "danger")
 			m.status = "Idle"
 			m.streamMsgIdx = -1
 			m.pendingConfirmID = ""
 			m.pendingConfirmTool = ""
+			m.syncApprovalTray()
 			m.input.Placeholder = "Ask the agent..."
 			m.cancel = nil
 			m.pendingUser = ""
@@ -800,10 +869,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.loaderHint = ""
 			m.currentRunAgent = ""
 			m.pendingUser = ""
+			m.refreshRoleCards("", "", "")
 			m.syncSpecGateNotice()
 			if ev.Content != "" && ev.Content != m.lastFinal {
-				m.messages = append(m.messages, chatMessage{Role: "assistant", AgentID: fallbackAgent(ev.AgentID, m.opts.DefaultAgentID), Content: ev.Content})
+				m.appendChatMessage(chatMessage{Role: "assistant", AgentID: fallbackAgent(ev.AgentID, m.opts.DefaultAgentID), Content: ev.Content})
 			}
+			m.addRuntimeTimeline("done", fallbackAgent(ev.AgentID, m.opts.DefaultAgentID), "Run completed", strings.TrimSpace(finalContent), "info")
 			if finalContent != "" {
 				m.logDebug(
 					"chat_assistant",
@@ -831,10 +902,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.rawStream = ""
 		m.pendingConfirmID = ""
 		m.pendingConfirmTool = ""
+		m.syncApprovalTray()
 		m.input.Placeholder = "Ask the agent..."
 		m.pendingUser = ""
 		m.cancel = nil
 		m.activeSessionsByAgent = make(map[string]int)
+		m.refreshRoleCards("", "", "")
 		m.syncSpecGateNotice()
 		return m, nil
 	}
@@ -848,153 +921,22 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-func (m model) View() string {
-	w := clamp(m.width, 80, 220)
-	h := clamp(m.height, 24, 80)
-
-	// Panel rendering adds 3 fixed lines per section:
-	// border top + section title/meta line + border bottom.
-	panelOverheadLines := 3
-	dropdownLines := m.estimateSlashDropdownLines()
-	// Non-panel lines in the full view:
-	// header, top separator, bottom separator, status line, controls line, input line, trailing newline.
-	fixedViewLines := 7 + dropdownLines
-	if m.pendingConfirmID != "" {
-		fixedViewLines++
-	}
-	panelContentBudget := h - fixedViewLines - (panelOverheadLines * 3)
-	if panelContentBudget < 6 {
-		panelContentBudget = 6
-	}
-	diffExpanded := m.shouldExpandDiffPanel()
-	chatHeight, toolsHeight, diffHeight := allocatePanelContentHeights(panelContentBudget, m.focusPanel, m.pendingConfirmID != "", diffExpanded)
-
-	header := m.renderTopBar(w)
-
-	chatLines := make([]string, 0, len(m.messages)*2)
-	for i, msg := range m.messages {
-		prefix := "Info"
-		switch msg.Role {
-		case "user":
-			prefix = "You>"
-		case "assistant":
-			if msg.AgentID != "" {
-				prefix = "AI(" + msg.AgentID + ")>"
-			} else {
-				prefix = "AI>"
-			}
-		}
-		chatLines = append(chatLines, prefix+": "+msg.Content)
-		if i != len(m.messages)-1 {
-			chatLines = append(chatLines, "")
-		}
-	}
-
-	toolLines := m.renderToolPanelLines()
-	if len(toolLines) == 0 {
-		toolLines = []string{"No tool activity yet."}
-	}
-	diffLines := m.diffLines
-	if len(diffLines) == 0 {
-		diffLines = []string{"No diff preview."}
-	}
-	if !diffExpanded {
-		if hasRenderableDiffContent(diffLines) {
-			diffLines = []string{"Diff preview hidden. Focus Diff panel (Ctrl+3) to inspect."}
-		} else {
-			diffLines = []string{"No pending diff. Panel collapsed."}
-		}
-	}
-
-	chatPanel := renderSection(
-		"Chat",
-		chatLines,
-		chatHeight,
-		w,
-		m.chatScroll,
-		m.focusPanel == panelChat,
-	)
-	toolsPanel := renderSection(
-		"Tools",
-		toolLines,
-		toolsHeight,
-		w,
-		m.toolsScroll,
-		m.focusPanel == panelTools,
-	)
-	diffTitle := "Diff Preview"
-	if m.pendingConfirmID != "" && m.pendingConfirmTool == "apply_patch" {
-		diffTitle = "Diff Preview [confirm y/n]"
-	} else if !diffExpanded {
-		diffTitle = "Diff Preview [collapsed]"
-	}
-	diffPanel := renderDiffSection(
-		diffTitle,
-		diffLines,
-		diffHeight,
-		w,
-		m.diffScroll,
-		m.focusPanel == panelDiff,
-	)
-
-	sep := subtleStyle.Width(w).Render(strings.Repeat("─", w))
-	statusLine := fmt.Sprintf("%s %s", statusLabelStyle.Render("Status:"), m.statusLine())
-	controlsLine := "Enter submit  / commands  Y/N confirm  Tab/Shift+Tab panel  PgUp/PgDn scroll  Ctrl+1/2/3 focus  Ctrl+C quit"
-	dropdown := m.renderSlashDropdown(w)
-
-	var b strings.Builder
-	b.WriteString(headerStyle.Width(w).Render(header))
-	b.WriteString("\n")
-	if m.pendingConfirmID != "" {
-		confirmTool := strings.TrimSpace(m.pendingConfirmTool)
-		if confirmTool == "" {
-			confirmTool = "change"
-		}
-		b.WriteString(highlightStyle.Width(w).Render(
-			truncate(
-				fmt.Sprintf(
-					"ACTION REQUIRED: %s %s is waiting for confirmation. Press Y to approve, N to reject.",
-					confirmTool,
-					m.pendingConfirmID,
-				),
-				w,
-			),
-		))
-		b.WriteString("\n")
-	}
-	b.WriteString(sep)
-	b.WriteString("\n")
-	b.WriteString(toolsPanel)
-	b.WriteString("\n")
-	b.WriteString(diffPanel)
-	b.WriteString("\n")
-	b.WriteString(chatPanel)
-	b.WriteString("\n")
-	b.WriteString(sep)
-	b.WriteString("\n")
-	b.WriteString(truncate(statusLine, w))
-	b.WriteString("\n")
-	b.WriteString(truncate(subtleStyle.Render(controlsLine), w))
-	b.WriteString("\n")
-	b.WriteString(highlightStyle.Render("You> "))
-	b.WriteString(m.input.View())
-	if dropdown != "" {
-		b.WriteString("\n")
-		b.WriteString(dropdown)
-	}
-	b.WriteString("\n")
-	return enforceMaxWidth(b.String(), w)
-}
-
 func (m model) stateLabel() string {
 	if m.running {
 		return "running"
 	}
-	if m.pendingConfirmID != "" {
-		return "awaiting_tool_confirm"
+	if m.approvalTray.Active {
+		switch m.approvalTray.Kind {
+		case "patch":
+			return "awaiting_patch_review"
+		case "tool":
+			return "awaiting_tool_confirm"
+		default:
+			return "awaiting_review"
+		}
 	}
-	if m.specCtl != nil {
-		if m.specState.ExecutionMode == specflow.ExecutionModeAutonomous {
+	if m.missionActive() {
+		if m.missionView.ExecutionMode == string(specflow.ExecutionModeAutonomous) || m.specState.ExecutionMode == specflow.ExecutionModeAutonomous {
 			switch m.specState.AutonomyState {
 			case specflow.AutonomyStateRunning:
 				return "spec_running"
@@ -1026,14 +968,10 @@ func (m model) statusLine() string {
 	if m.running {
 		return "Working: " + m.loaderSummary()
 	}
-	if m.pendingConfirmID != "" {
-		toolName := strings.TrimSpace(m.pendingConfirmTool)
-		if toolName == "" {
-			toolName = "change"
-		}
-		return fmt.Sprintf("%s %s pending (y/n)", toolName, m.pendingConfirmID)
+	if m.approvalTray.Active {
+		return fallbackText(m.approvalTray.Summary, "Approval pending")
 	}
-	if m.specCtl != nil {
+	if m.missionActive() {
 		switch {
 		case m.specState.ExecutionMode == specflow.ExecutionModeAutonomous && m.specState.AutonomyState == specflow.AutonomyStateEscalationPending:
 			return "Spec escalation pending"
@@ -1047,6 +985,9 @@ func (m model) statusLine() string {
 			return "Spec ready to execute (press Y to start / N to pause)"
 		case m.specInteractiveGatesEnabled() && m.specState.AwaitingFeedback:
 			return "Spec awaiting feedback (submit revision notes)"
+		}
+		if strings.TrimSpace(m.missionView.Summary) != "" {
+			return m.missionView.Summary
 		}
 	}
 	if m.slashError != "" {
@@ -1075,11 +1016,6 @@ func (m model) renderTopBar(width int) string {
 		renderStateBadge(m.stateLabel(), m.running, loader, m.loaderSummary()),
 		badgeInfoStyle.Render("agent " + m.headerAgentLabel()),
 		badgeNeutralStyle.Render("workspace " + m.workspaceRel),
-	}
-	if m.modelProvider != "" && m.modelName != "" {
-		parts = append(parts, badgeNeutralStyle.Render("model "+m.modelProvider+"/"+m.modelName))
-	} else {
-		parts = append(parts, badgeNeutralStyle.Render("model n/a"))
 	}
 	if m.modelStep > 0 {
 		parts = append(parts, badgeNeutralStyle.Render(fmt.Sprintf("step %d", m.modelStep)))
@@ -1144,12 +1080,12 @@ func renderStateBadge(state string, running bool, loader string, detail string) 
 		if detail == "" {
 			detail = "running"
 		}
-		return badgeRunStyle.Render(fmt.Sprintf("state %s %s", loader, detail))
+		return badgeRunStyle.Render(fmt.Sprintf("● %s %s", loader, detail))
 	}
 	if strings.Contains(state, "confirm") {
-		return badgeWarnStyle.Render("state " + state)
+		return badgeWarnStyle.Render("▲ " + state)
 	}
-	return badgeNeutralStyle.Render("state " + state)
+	return badgeNeutralStyle.Render("◇ " + state)
 }
 
 func (m model) loaderSummary() string {
@@ -1246,28 +1182,6 @@ func preferredActiveAgent(active map[string]int) string {
 	return bestID
 }
 
-func enforceMaxWidth(rendered string, maxWidth int) string {
-	if maxWidth <= 0 || rendered == "" {
-		return rendered
-	}
-	lines := strings.Split(rendered, "\n")
-	needsClamp := false
-	for i := range lines {
-		if lipgloss.Width(lines[i]) > maxWidth {
-			needsClamp = true
-			break
-		}
-	}
-	if !needsClamp {
-		return rendered
-	}
-	limiter := lipgloss.NewStyle().MaxWidth(maxWidth)
-	for i := range lines {
-		lines[i] = limiter.Render(lines[i])
-	}
-	return strings.Join(lines, "\n")
-}
-
 func valueOrDash(v string) string {
 	v = strings.TrimSpace(v)
 	if v == "" {
@@ -1289,7 +1203,7 @@ func (m *model) applyStartupHealth() {
 		lines = append(lines, "- "+line)
 		m.appendTool("health: " + line)
 	}
-	m.messages = append(m.messages, chatMessage{Role: "system", Content: strings.Join(lines, "\n")})
+	m.appendChatMessage(chatMessage{Role: "system", Content: strings.Join(lines, "\n")})
 	if m.healthDegraded {
 		m.status = "Startup health degraded"
 	}
@@ -1424,10 +1338,10 @@ func allocatePanelContentHeights(total, focusPanel int, pendingConfirm, diffExpa
 			return max(1, remaining), 1, 1
 		}
 		toolsPct := 28
-		if focusPanel == panelTools {
+		if focusPanel == moduleTimeline {
 			toolsPct = 40
 		}
-		if focusPanel == panelChat {
+		if focusPanel == moduleChat {
 			toolsPct = 22
 		}
 		tools = remaining * toolsPct / 100
@@ -1450,11 +1364,11 @@ func allocatePanelContentHeights(total, focusPanel int, pendingConfirm, diffExpa
 	diffPct := 22
 
 	switch focusPanel {
-	case panelChat:
+	case moduleChat:
 		chatPct, toolsPct, diffPct = 66, 16, 18
-	case panelTools:
+	case moduleTimeline:
 		chatPct, toolsPct, diffPct = 46, 36, 18
-	case panelDiff:
+	case moduleReview:
 		chatPct, toolsPct, diffPct = 44, 18, 38
 	}
 	if pendingConfirm {
@@ -1515,7 +1429,7 @@ func (m *model) ensureStreamMessage() int {
 	if m.streamMsgIdx >= 0 && m.streamMsgIdx < len(m.messages) {
 		return m.streamMsgIdx
 	}
-	m.messages = append(m.messages, chatMessage{Role: "assistant", AgentID: m.activeAgent, Content: "..."})
+	m.appendChatMessage(chatMessage{Role: "assistant", AgentID: m.activeAgent, Content: "..."})
 	m.streamMsgIdx = len(m.messages) - 1
 	return m.streamMsgIdx
 }
@@ -2033,6 +1947,7 @@ func (m *model) autocompleteSlashSelection() {
 	m.status = "Command completed"
 	m.slashError = ""
 	m.refreshSlashMenu()
+	m.input.CursorEnd()
 }
 
 func (m *model) insertSlashTemplate() {
@@ -2044,6 +1959,7 @@ func (m *model) insertSlashTemplate() {
 	m.status = "Command inserted"
 	m.slashError = ""
 	m.refreshSlashMenu()
+	m.input.CursorEnd()
 }
 
 func (m *model) estimateSlashDropdownLines() int {
@@ -2067,7 +1983,13 @@ func (m model) renderSlashDropdown(width int) string {
 	if len(rows) > 6 {
 		rows = rows[:6]
 	}
-	contentWidth := clamp(width-10, 20, 220)
+	contentWidth := width - 10
+	if contentWidth < 1 {
+		contentWidth = 1
+	}
+	if contentWidth > 220 {
+		contentWidth = 220
+	}
 
 	var b strings.Builder
 	filter := strings.TrimSpace(m.input.Value())
@@ -2096,23 +2018,31 @@ func (m model) renderSlashDropdown(width int) string {
 
 func (m *model) adjustFocusedScroll(delta int) {
 	switch m.focusPanel {
-	case panelChat:
+	case moduleMission:
+		m.missionScroll = max(0, m.missionScroll+delta)
+	case moduleTimeline:
+		m.timelineScroll = max(0, m.timelineScroll+delta)
+	case moduleTaskGraph:
+		m.taskGraphScroll = max(0, m.taskGraphScroll+delta)
+	case moduleReview:
+		m.reviewScroll = max(0, m.reviewScroll+delta)
+	case moduleChat:
 		m.chatScroll = max(0, m.chatScroll+delta)
-	case panelTools:
-		m.toolsScroll = max(0, m.toolsScroll+delta)
-	case panelDiff:
-		m.diffScroll = max(0, m.diffScroll+delta)
 	}
 }
 
 func (m *model) resetFocusedScroll() {
 	switch m.focusPanel {
-	case panelChat:
+	case moduleMission:
+		m.missionScroll = 0
+	case moduleTimeline:
+		m.timelineScroll = 0
+	case moduleTaskGraph:
+		m.taskGraphScroll = 0
+	case moduleReview:
+		m.reviewScroll = 0
+	case moduleChat:
 		m.chatScroll = 0
-	case panelTools:
-		m.toolsScroll = 0
-	case panelDiff:
-		m.diffScroll = 0
 	}
 }
 
@@ -2146,8 +2076,9 @@ func (m *model) startSession(query string) tea.Cmd {
 	m.submitted++
 	agentID := fallbackAgent(strings.TrimSpace(m.activeAgent), m.opts.DefaultAgentID)
 	m.resetSessionVisuals()
-	m.messages = append(m.messages, chatMessage{Role: "user", Content: query})
-	m.messages = append(m.messages, chatMessage{Role: "assistant", AgentID: agentID, Content: "..."})
+	m.initDashboardState()
+	m.appendChatMessage(chatMessage{Role: "user", Content: query})
+	m.appendChatMessage(chatMessage{Role: "assistant", AgentID: agentID, Content: "..."})
 	m.streamMsgIdx = len(m.messages) - 1
 	m.rawStream = ""
 	m.lastFinal = ""
@@ -2159,6 +2090,8 @@ func (m *model) startSession(query string) tea.Cmd {
 	m.currentRunAgent = agentID
 	m.status = "Running"
 	m.activeSessionsByAgent = map[string]int{agentID: 1}
+	m.refreshRoleCards(agentID, "Starting run", "run")
+	m.addRuntimeTimeline("user_prompt", agentID, "Prompt submitted", truncate(strings.TrimSpace(query), 120), "info")
 	m.chatScroll = 0
 	m.input.SetValue("")
 	m.logInfo(
@@ -2197,7 +2130,7 @@ func (m *model) startSession(query string) tea.Cmd {
 		m.currentRunAgent = ""
 		m.pendingUser = ""
 		errMsg := presentableError(err)
-		m.messages = append(m.messages, chatMessage{Role: "system", Content: "Error: " + errMsg})
+		m.appendChatMessage(chatMessage{Role: "system", Content: "Error: " + errMsg})
 		m.appendTool("error: " + errMsg)
 		m.status = "Idle"
 		m.logError(
@@ -2214,19 +2147,21 @@ func (m *model) startSession(query string) tea.Cmd {
 
 func (m *model) startSpecOperation(label string, userPrompt string, fn func(context.Context) (<-chan runtime.Event, error)) tea.Cmd {
 	if m.specCtl == nil {
-		m.messages = append(m.messages, chatMessage{Role: "system", Content: "Error: spec workflow controller is not configured."})
+		m.appendChatMessage(chatMessage{Role: "system", Content: "Error: spec workflow controller is not configured."})
 		m.status = "Command error"
 		return nil
 	}
 	if userPrompt != "" {
-		m.messages = append(m.messages, chatMessage{Role: "user", Content: userPrompt})
+		m.appendChatMessage(chatMessage{Role: "user", Content: userPrompt})
 	}
+	m.initDashboardState()
 	m.running = true
 	m.runStartedAt = time.Now()
 	m.loaderHint = strings.ToLower(strings.TrimSpace(label))
 	m.currentRunAgent = ""
 	m.status = "Running"
 	m.activeSessionsByAgent = make(map[string]int)
+	m.addRuntimeTimeline("spec_operation", "orchestrator", strings.TrimSpace(label), truncate(strings.TrimSpace(userPrompt), 120), "run")
 	m.input.SetValue("")
 	m.rawStream = ""
 	m.streamMsgIdx = -1
@@ -2244,7 +2179,7 @@ func (m *model) startSpecOperation(label string, userPrompt string, fn func(cont
 		m.currentRunAgent = ""
 		m.pendingUser = ""
 		m.cancel = nil
-		m.messages = append(m.messages, chatMessage{Role: "system", Content: "Error: " + err.Error()})
+		m.appendChatMessage(chatMessage{Role: "system", Content: "Error: " + err.Error()})
 		m.status = "Command error"
 		return nil
 	}
@@ -2301,10 +2236,11 @@ func (m *model) syncSpecGateNotice() {
 		if m.pendingConfirmID == "" && !m.running {
 			m.input.Placeholder = "Ask the agent..."
 		}
+		m.syncApprovalTray()
 		return
 	}
 	if key != m.lastSpecGateNotice {
-		m.messages = append(m.messages, chatMessage{Role: "system", Content: msg})
+		m.appendChatMessage(chatMessage{Role: "system", Content: msg})
 		m.lastSpecGateNotice = key
 	}
 	if m.pendingConfirmID == "" && !m.running {
@@ -2313,6 +2249,7 @@ func (m *model) syncSpecGateNotice() {
 			m.input.Placeholder = placeholder
 		}
 	}
+	m.syncApprovalTray()
 }
 
 func (m *model) specGateNotice() (key, message, status, placeholder string) {
@@ -2410,25 +2347,25 @@ func (m *model) executeSlashCommand(cmd ParsedCommand) tea.Cmd {
 		for _, def := range commandCatalog() {
 			lines = append(lines, fmt.Sprintf("- %s: %s (example: %s)", commandSignature(def), def.Description, def.Example))
 		}
-		m.messages = append(m.messages, chatMessage{Role: "system", Content: strings.Join(lines, "\n")})
+		m.appendChatMessage(chatMessage{Role: "system", Content: strings.Join(lines, "\n")})
 		m.status = "Help displayed"
 		m.logInfo("command_help", logging.F("agent", agentID), logging.F("workspace", m.workspaceRel))
 		return nil
 	case "/spec":
 		if m.specCtl == nil {
-			m.messages = append(m.messages, chatMessage{Role: "system", Content: "Error: spec workflow controller is not configured."})
+			m.appendChatMessage(chatMessage{Role: "system", Content: "Error: spec workflow controller is not configured."})
 			m.status = "Command error"
 			return nil
 		}
 		parts := strings.Fields(args)
 		if len(parts) == 0 {
 			if err := m.specCtl.Arm(m.workspaceRel); err != nil {
-				m.messages = append(m.messages, chatMessage{Role: "system", Content: "Error: " + err.Error()})
+				m.appendChatMessage(chatMessage{Role: "system", Content: "Error: " + err.Error()})
 				m.status = "Command error"
 				return nil
 			}
 			m.refreshSpecState()
-			m.messages = append(m.messages, chatMessage{Role: "system", Content: "Spec mode armed. Your next prompt will start the spec workflow."})
+			m.appendChatMessage(chatMessage{Role: "system", Content: "Spec mode armed. Your next prompt will start the spec workflow."})
 			m.status = "Spec armed"
 			m.logInfo("command_spec_arm", logging.F("agent", agentID), logging.F("workspace", m.workspaceRel))
 			return nil
@@ -2467,12 +2404,12 @@ func (m *model) executeSlashCommand(cmd ParsedCommand) tea.Cmd {
 			if st.PendingEscalation != nil {
 				lines = append(lines, fmt.Sprintf("- Escalation: %s", st.PendingEscalation.Message))
 			}
-			m.messages = append(m.messages, chatMessage{Role: "system", Content: strings.Join(lines, "\n")})
+			m.appendChatMessage(chatMessage{Role: "system", Content: strings.Join(lines, "\n")})
 			m.status = "Spec status shown"
 			return nil
 		case "stop":
 			if err := m.specCtl.Stop(m.workspaceRel); err != nil {
-				m.messages = append(m.messages, chatMessage{Role: "system", Content: "Error: " + err.Error()})
+				m.appendChatMessage(chatMessage{Role: "system", Content: "Error: " + err.Error()})
 				m.status = "Command error"
 				return nil
 			}
@@ -2480,12 +2417,12 @@ func (m *model) executeSlashCommand(cmd ParsedCommand) tea.Cmd {
 				m.cancel()
 			}
 			m.refreshSpecState()
-			m.messages = append(m.messages, chatMessage{Role: "system", Content: "Spec workflow stopped."})
+			m.appendChatMessage(chatMessage{Role: "system", Content: "Spec workflow stopped."})
 			m.status = "Spec stopped"
 			return nil
 		case "resume":
 			if m.running {
-				m.messages = append(m.messages, chatMessage{Role: "system", Content: "A session is already running."})
+				m.appendChatMessage(chatMessage{Role: "system", Content: "A session is already running."})
 				m.status = "Running"
 				return nil
 			}
@@ -2494,23 +2431,23 @@ func (m *model) executeSlashCommand(cmd ParsedCommand) tea.Cmd {
 			})
 		case "use":
 			if len(parts) < 2 {
-				m.messages = append(m.messages, chatMessage{Role: "system", Content: "Error: usage is /spec use <feature_name>"})
+				m.appendChatMessage(chatMessage{Role: "system", Content: "Error: usage is /spec use <feature_name>"})
 				m.status = "Command error"
 				return nil
 			}
 			feature := strings.TrimSpace(strings.Join(parts[1:], " "))
 			if err := m.specCtl.UseFeature(m.workspaceRel, feature); err != nil {
-				m.messages = append(m.messages, chatMessage{Role: "system", Content: "Error: " + err.Error()})
+				m.appendChatMessage(chatMessage{Role: "system", Content: "Error: " + err.Error()})
 				m.status = "Command error"
 				return nil
 			}
 			m.refreshSpecState()
-			m.messages = append(m.messages, chatMessage{Role: "system", Content: fmt.Sprintf("Spec feature selected: %q.", feature)})
+			m.appendChatMessage(chatMessage{Role: "system", Content: fmt.Sprintf("Spec feature selected: %q.", feature)})
 			m.status = "Spec feature selected"
 			return nil
 		default:
 			if m.running {
-				m.messages = append(m.messages, chatMessage{Role: "system", Content: "A session is already running."})
+				m.appendChatMessage(chatMessage{Role: "system", Content: "A session is already running."})
 				m.status = "Running"
 				return nil
 			}
@@ -2518,14 +2455,14 @@ func (m *model) executeSlashCommand(cmd ParsedCommand) tea.Cmd {
 		}
 	case "/workspace":
 		if args == "" {
-			m.messages = append(m.messages, chatMessage{Role: "system", Content: fmt.Sprintf("Current workspace: %q", m.workspaceRel)})
+			m.appendChatMessage(chatMessage{Role: "system", Content: fmt.Sprintf("Current workspace: %q", m.workspaceRel)})
 			m.status = "Workspace shown"
 			return nil
 		}
 		if strings.EqualFold(args, "reset") {
 			m.workspaceRel = "."
 			m.status = "Workspace reset"
-			m.messages = append(m.messages, chatMessage{Role: "system", Content: `Workspace reset to ".". Applies to next submission.`})
+			m.appendChatMessage(chatMessage{Role: "system", Content: `Workspace reset to ".". Applies to next submission.`})
 			m.logInfo("command_workspace_reset", logging.F("agent", agentID), logging.F("workspace", m.workspaceRel))
 			return nil
 		}
@@ -2533,18 +2470,18 @@ func (m *model) executeSlashCommand(cmd ParsedCommand) tea.Cmd {
 		if err != nil {
 			m.slashError = "workspace error: " + err.Error()
 			m.status = "Command error"
-			m.messages = append(m.messages, chatMessage{Role: "system", Content: "Error: " + err.Error()})
+			m.appendChatMessage(chatMessage{Role: "system", Content: "Error: " + err.Error()})
 			return nil
 		}
 		m.workspaceRel = norm
 		m.status = "Workspace set"
-		m.messages = append(m.messages, chatMessage{Role: "system", Content: fmt.Sprintf("Workspace set to %q. Applies to next submission.", m.workspaceRel)})
+		m.appendChatMessage(chatMessage{Role: "system", Content: fmt.Sprintf("Workspace set to %q. Applies to next submission.", m.workspaceRel)})
 		m.logInfo("command_workspace_set", logging.F("agent", agentID), logging.F("workspace", m.workspaceRel))
 		return nil
 	case "/agent":
 		if args == "" {
 			available := strings.Join(m.agentIDs, ", ")
-			m.messages = append(m.messages, chatMessage{
+			m.appendChatMessage(chatMessage{
 				Role:    "system",
 				Content: fmt.Sprintf("Current agent: %q. Available: [%s]", agentID, available),
 			})
@@ -2555,16 +2492,16 @@ func (m *model) executeSlashCommand(cmd ParsedCommand) tea.Cmd {
 		if !m.isKnownAgent(next) {
 			m.slashError = fmt.Sprintf("unknown agent %q. Use /agent to list valid IDs.", next)
 			m.status = "Command error"
-			m.messages = append(m.messages, chatMessage{Role: "system", Content: "Error: " + m.slashError})
+			m.appendChatMessage(chatMessage{Role: "system", Content: "Error: " + m.slashError})
 			return nil
 		}
 		m.activeAgent = next
 		m.status = "Agent switched"
-		m.messages = append(m.messages, chatMessage{Role: "system", Content: fmt.Sprintf("Active agent set to %q. Applies to next submission.", next)})
+		m.appendChatMessage(chatMessage{Role: "system", Content: fmt.Sprintf("Active agent set to %q. Applies to next submission.", next)})
 		m.logInfo("command_agent_set", logging.F("agent", next), logging.F("workspace", m.workspaceRel))
 		return nil
 	case "/clear":
-		m.messages = []chatMessage{{Role: "system", Content: "Chat cleared. Tool timeline and diff preview were kept."}}
+		m.replaceChatMessages([]chatMessage{{Role: "system", Content: "Chat cleared. Tool timeline and diff preview were kept."}})
 		m.history = nil
 		m.rawStream = ""
 		m.lastFinal = ""
@@ -2583,7 +2520,7 @@ func (m *model) executeSlashCommand(cmd ParsedCommand) tea.Cmd {
 		if m.allowAllChangesForWorkspace() {
 			changePolicy = "allow_all"
 		}
-		m.messages = append(m.messages, chatMessage{
+		m.appendChatMessage(chatMessage{
 			Role: "system",
 			Content: fmt.Sprintf(
 				"Status: state=%s agent=%s workspace=%s changes=%s model=%s step=%d tokens=%d tokens_total=%d health=%s running=%t",
@@ -2607,7 +2544,7 @@ func (m *model) executeSlashCommand(cmd ParsedCommand) tea.Cmd {
 			if m.allowAllChangesForWorkspace() {
 				mode = "allow all changes"
 			}
-			m.messages = append(m.messages, chatMessage{
+			m.appendChatMessage(chatMessage{
 				Role:    "system",
 				Content: fmt.Sprintf("Workspace %q change policy: %s.", m.workspaceRel, mode),
 			})
@@ -2617,7 +2554,7 @@ func (m *model) executeSlashCommand(cmd ParsedCommand) tea.Cmd {
 		switch strings.ToLower(strings.TrimSpace(args)) {
 		case "allow", "all", "on", "enable":
 			m.setAllowAllChangesForWorkspace(true)
-			m.messages = append(m.messages, chatMessage{
+			m.appendChatMessage(chatMessage{
 				Role: "system",
 				Content: fmt.Sprintf(
 					"Workspace %q change policy set to allow all changes. apply_patch confirmations will be auto-approved.",
@@ -2628,7 +2565,7 @@ func (m *model) executeSlashCommand(cmd ParsedCommand) tea.Cmd {
 			m.logInfo("command_changes_allow", logging.F("agent", agentID), logging.F("workspace", m.workspaceRel))
 		case "confirm", "ask", "off", "disable":
 			m.setAllowAllChangesForWorkspace(false)
-			m.messages = append(m.messages, chatMessage{
+			m.appendChatMessage(chatMessage{
 				Role:    "system",
 				Content: fmt.Sprintf("Workspace %q change policy set to confirm each patch.", m.workspaceRel),
 			})
@@ -2637,13 +2574,13 @@ func (m *model) executeSlashCommand(cmd ParsedCommand) tea.Cmd {
 		default:
 			m.slashError = `invalid /changes argument. Use "/changes allow" or "/changes confirm".`
 			m.status = "Command error"
-			m.messages = append(m.messages, chatMessage{Role: "system", Content: "Error: " + m.slashError})
+			m.appendChatMessage(chatMessage{Role: "system", Content: "Error: " + m.slashError})
 		}
 		return nil
 	default:
 		m.slashError = fmt.Sprintf("Unknown command %q. Use /help.", name)
 		m.status = "Command error"
-		m.messages = append(m.messages, chatMessage{Role: "system", Content: m.slashError})
+		m.appendChatMessage(chatMessage{Role: "system", Content: m.slashError})
 		return nil
 	}
 }
@@ -2673,7 +2610,7 @@ func (m model) shouldExpandDiffPanel() bool {
 	if m.pendingConfirmID != "" {
 		return true
 	}
-	if m.focusPanel == panelDiff {
+	if m.focusPanel == moduleReview {
 		return true
 	}
 	return false
@@ -2908,11 +2845,52 @@ func extractJSONContentField(raw, field string) (value string, complete bool, fo
 	return b.String(), false, true
 }
 
+func appendWrappedDisplayLine(dst []string, s string, width int, continuationIndent string) []string {
+	if width <= 0 {
+		return append(dst, "")
+	}
+	if ansi.StringWidth(s) <= width {
+		return append(dst, s)
+	}
+	remaining := s
+	indent := strings.TrimRight(continuationIndent, "\r")
+	if indentWidth := ansi.StringWidth(indent); indentWidth >= width {
+		capped := width / 3
+		if capped >= width {
+			capped = width - 1
+		}
+		if capped < 0 {
+			capped = 0
+		}
+		indent = strings.Repeat(" ", capped)
+	}
+	first := true
+	for ansi.StringWidth(remaining) > width {
+		available := width
+		prefix := ""
+		if !first && indent != "" {
+			prefix = indent
+			available -= ansi.StringWidth(prefix)
+			if available <= 0 {
+				available = width
+				prefix = ""
+			}
+		}
+		dst = append(dst, prefix+ansi.Cut(remaining, 0, available))
+		remaining = ansi.Cut(remaining, available, ansi.StringWidth(remaining))
+		first = false
+	}
+	if !first && indent != "" {
+		return append(dst, indent+remaining)
+	}
+	return append(dst, remaining)
+}
+
 func appendWrappedParagraph(dst []string, s string, width int) []string {
 	if width <= 4 {
 		return append(dst, s)
 	}
-	if !strings.ContainsAny(s, "\r\n") && len(s) <= width {
+	if !strings.ContainsAny(s, "\r\n") && ansi.StringWidth(s) <= width {
 		return append(dst, s)
 	}
 	parts := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
@@ -2922,27 +2900,16 @@ func appendWrappedParagraph(dst []string, s string, width int) []string {
 			dst = append(dst, "")
 			continue
 		}
-		for len(part) > width {
-			dst = append(dst, part[:width])
-			part = part[width:]
-		}
-		dst = append(dst, part)
+		dst = appendWrappedDisplayLine(dst, part, width, "")
 	}
 	return dst
 }
 
-func wrapParagraph(s string, width int) []string {
-	return appendWrappedParagraph(nil, s, width)
-}
-
 func truncate(s string, width int) string {
-	if len(s) <= width {
+	if ansi.StringWidth(s) <= width {
 		return s
 	}
-	if width <= 3 {
-		return s[:width]
-	}
-	return s[:width-3] + "..."
+	return ansi.Truncate(s, width, "...")
 }
 
 func fallbackAgent(agentID, fallback string) string {
@@ -2954,14 +2921,18 @@ func fallbackAgent(agentID, fallback string) string {
 
 func panelLabel(panel int) string {
 	switch panel {
-	case panelChat:
+	case moduleMission:
+		return "Mission"
+	case moduleTimeline:
+		return "Timeline"
+	case moduleTaskGraph:
+		return "Task Graph"
+	case moduleReview:
+		return "Review Tray"
+	case moduleChat:
 		return "Chat"
-	case panelTools:
-		return "Tools"
-	case panelDiff:
-		return "Diff Preview"
 	default:
-		return "Chat"
+		return "Mission"
 	}
 }
 
@@ -2973,13 +2944,6 @@ func clamp(v, minV, maxV int) int {
 		return maxV
 	}
 	return v
-}
-
-func max(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
 }
 
 func isSubmitKey(msg tea.KeyMsg) bool {

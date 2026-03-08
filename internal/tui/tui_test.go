@@ -3,10 +3,12 @@ package tui
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"autopilot/internal/models"
 	"autopilot/internal/runtime"
@@ -21,7 +23,7 @@ import (
 func newTestModel() model {
 	ti := textinput.New()
 	ti.Focus()
-	return model{
+	m := model{
 		rt:                    &runtime.Runtime{},
 		opts:                  Options{DefaultAgentID: "orchestrator", AgentIDs: []string{"orchestrator", "architect", "editor", "reviewer", "security_analyst", "tester"}, MaxLogLines: 1200},
 		input:                 ti,
@@ -41,6 +43,8 @@ func newTestModel() model {
 		delegateParentByDepth: map[int]string{},
 		activeSessionsByAgent: map[string]int{},
 	}
+	m.initDashboardState()
+	return m
 }
 
 func mustUpdate(t *testing.T, m model, msg tea.Msg) model {
@@ -146,6 +150,23 @@ func TestSlashTabAutocomplete(t *testing.T) {
 	m = mustUpdate(t, m, tea.KeyMsg{Type: tea.KeyTab})
 	if !strings.HasPrefix(m.input.Value(), "/workspace") {
 		t.Fatalf("expected workspace autocompletion, got %q", m.input.Value())
+	}
+	if m.input.Position() != len(m.input.Value()) {
+		t.Fatalf("expected cursor at end after autocomplete, got pos=%d len=%d", m.input.Position(), len(m.input.Value()))
+	}
+}
+
+func TestSlashEnterTemplateMovesCursorToEnd(t *testing.T) {
+	m := newTestModel()
+	m.input.SetValue("/wor")
+	m.refreshSlashMenu()
+
+	m = mustUpdate(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.input.Value() != "/workspace" {
+		t.Fatalf("expected workspace template insertion, got %q", m.input.Value())
+	}
+	if m.input.Position() != len(m.input.Value()) {
+		t.Fatalf("expected cursor at end after template insertion, got pos=%d len=%d", m.input.Position(), len(m.input.Value()))
 	}
 }
 
@@ -651,6 +672,251 @@ func TestView_NoHorizontalOverflow(t *testing.T) {
 	}
 }
 
+func TestView_FitsTerminalHeightAcrossLayouts(t *testing.T) {
+	cases := []struct {
+		name   string
+		width  int
+		height int
+	}{
+		{name: "wide_full", width: 170, height: 44},
+		{name: "wide_tall", width: 240, height: 96},
+		{name: "medium_full", width: 132, height: 44},
+		{name: "narrow_full", width: 100, height: 44},
+		{name: "compact_short", width: 170, height: 30},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newTestModel()
+			m.width = tc.width
+			m.height = tc.height
+			m.focusPanel = moduleReview
+			m.missionView = MissionSnapshotView{
+				Workflow:          "specflow",
+				FeatureName:       "todo-app",
+				Phase:             "executing",
+				ExecutionMode:     "autonomous",
+				AutonomyState:     "verifying",
+				Summary:           "Tester verifying batch 3",
+				Detail:            "Reviewing persistence and sync checks",
+				CurrentTaskIDs:    []string{"3.1", "3.2"},
+				CurrentTaskTitles: []string{"Implement sqlite store", "Add sync retries"},
+				ActiveAgent:       "tester",
+				ActiveAgents:      []string{"orchestrator", "tester"},
+				Progress: runtime.MissionProgress{
+					Total:      8,
+					Done:       3,
+					InProgress: 1,
+					Verifying:  2,
+					Repairing:  1,
+					Pending:    1,
+				},
+			}
+			m.timelineEntries = []TimelineEntry{
+				{Summary: "Requirements completed", Detail: "Approved automatically", AgentID: "orchestrator", Level: "info"},
+				{Summary: "Implementing task 3.1", Detail: "Editor updated sqlite adapter", AgentID: "editor", Level: "run"},
+				{Summary: "Tester verifying batch 3", Detail: "Running go test ./...", AgentID: "tester", Level: "run"},
+			}
+			m.taskGraphView = TaskGraphView{
+				CurrentIDs: []string{"3.1", "3.2"},
+				Progress:   m.missionView.Progress,
+				Rows: []TaskRowView{
+					{ID: "1.0", Number: "1.0", Title: "Bootstrap app shell", Status: "done", AssignedRole: "editor"},
+					{ID: "2.0", Number: "2.0", Title: "Add command routing", Status: "done", AssignedRole: "editor"},
+					{ID: "3.1", Number: "3.1", Title: "Implement sqlite store", Status: "verifying", AssignedRole: "editor", WriteScope: []string{"internal/store"}, Verification: 2},
+					{ID: "3.2", Number: "3.2", Title: "Add sync retries", Status: "repairing", AssignedRole: "editor", WriteScope: []string{"internal/sync"}, Retries: 1, ReopenReason: "Reviewer requested retry backoff coverage"},
+				},
+			}
+			m.findingsView = FindingsView{
+				Items: []runtime.MissionFinding{
+					{Role: "reviewer", Severity: "medium", Summary: "Retry backoff needs unit coverage"},
+					{Role: "security_analyst", Severity: "low", Summary: "Input validation path needs one more assertion"},
+				},
+			}
+			m.escalationView = EscalationView{
+				Active:  true,
+				Kind:    "connectivity",
+				Message: "Wavespeed timed out while verifying batch 3",
+				TaskID:  "3.2",
+			}
+			m.approvalTray = ApprovalTrayState{
+				Active:   true,
+				Kind:     "patch",
+				ID:       "patch_123",
+				ToolName: "apply_patch",
+				Summary:  "Patch approval required",
+				Detail:   "Editor proposes updates to the sqlite repository.",
+				Lines: []string{
+					"File: internal/store/sqlite.go",
+					"@@",
+					"-return nil",
+					"+return db.Commit()",
+				},
+				Prompt: "Press Y to approve or N to reject this patch.",
+			}
+			m.messages = []chatMessage{
+				{Role: "system", Content: "Mission resumed from previous interruption."},
+				{Role: "user", Content: "Implement offline sync."},
+				{Role: "assistant", AgentID: "orchestrator", Content: "Autonomous mission is running."},
+			}
+			m.syncApprovalTray()
+
+			out := m.View()
+			lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
+			if len(lines) > tc.height {
+				t.Fatalf("expected view to fit terminal height %d, got %d lines", tc.height, len(lines))
+			}
+			for _, line := range lines {
+				if lipgloss.Width(line) != tc.width {
+					t.Fatalf("expected exact viewport width %d, got %d: %q", tc.width, lipgloss.Width(line), line)
+				}
+			}
+		})
+	}
+}
+
+func TestView_FooterStatusStaysSingleLine(t *testing.T) {
+	m := newTestModel()
+	m.width = 120
+	m.height = 34
+	m.running = true
+	m.loaderHint = "model openai/gpt-5.2 step 2 | Requirements ready. Generating design with additional context that should be truncated instead of wrapping"
+
+	out := m.View()
+	lines := strings.Split(out, "\n")
+	statusCount := 0
+	for _, line := range lines {
+		if strings.Contains(line, "Status:") {
+			statusCount++
+		}
+	}
+	if statusCount != 1 {
+		t.Fatalf("expected exactly one footer status line, got %d", statusCount)
+	}
+	if len(lines) != m.height {
+		t.Fatalf("expected exact viewport height %d, got %d", m.height, len(lines))
+	}
+	for _, line := range lines {
+		if lipgloss.Width(line) != m.width {
+			t.Fatalf("expected exact viewport width %d, got %d: %q", m.width, lipgloss.Width(line), line)
+		}
+	}
+}
+
+func TestView_TightViewportKeepsSingleStatusLine(t *testing.T) {
+	m := newTestModel()
+	m.width = 84
+	m.height = 8
+	m.running = true
+	m.loaderHint = "Generating requirements"
+	m.runStartedAt = time.Now().Add(-7 * time.Second)
+	m.input.SetValue("Ask the agent...")
+
+	out := m.View()
+	lines := strings.Split(out, "\n")
+	statusCount := 0
+	for _, line := range lines {
+		if strings.Contains(line, "Status:") {
+			statusCount++
+		}
+	}
+	if statusCount != 1 {
+		t.Fatalf("expected exactly one status line in tight viewport, got %d\n%s", statusCount, out)
+	}
+	if len(lines) != m.height {
+		t.Fatalf("expected exact viewport height %d, got %d", m.height, len(lines))
+	}
+	for _, line := range lines {
+		if lipgloss.Width(line) != m.width {
+			t.Fatalf("expected exact viewport width %d, got %d: %q", m.width, lipgloss.Width(line), line)
+		}
+	}
+}
+
+func TestView_RepaintAfterLongFrameKeepsExactViewport(t *testing.T) {
+	m := newTestModel()
+	m.width = 140
+	m.height = 36
+	m.running = true
+	m.loaderHint = strings.Repeat("very long live status ", 10)
+	m.timelineEntries = []TimelineEntry{
+		{Summary: strings.Repeat("timeline detail ", 12), Detail: strings.Repeat("detail ", 20), AgentID: "orchestrator", Level: "run"},
+	}
+
+	longFrame := m.View()
+	longLines := strings.Split(strings.TrimRight(longFrame, "\n"), "\n")
+	if len(longLines) != m.height {
+		t.Fatalf("expected long frame height %d, got %d", m.height, len(longLines))
+	}
+
+	m.running = false
+	m.loaderHint = ""
+	m.timelineEntries = []TimelineEntry{
+		{Summary: "Short update", AgentID: "orchestrator", Level: "info"},
+	}
+	shortFrame := m.View()
+	shortLines := strings.Split(strings.TrimRight(shortFrame, "\n"), "\n")
+	if len(shortLines) != m.height {
+		t.Fatalf("expected short frame height %d, got %d", m.height, len(shortLines))
+	}
+	for _, line := range shortLines {
+		if lipgloss.Width(line) != m.width {
+			t.Fatalf("expected exact viewport width %d after repaint, got %d: %q", m.width, lipgloss.Width(line), line)
+		}
+	}
+}
+
+func TestView_SlashDropdownKeepsDashboardVisibleDuringSpecRun(t *testing.T) {
+	m := newTestModel()
+	m.width = 200
+	m.height = 64
+	m.running = true
+	m.loaderHint = "Clarifying mission"
+	m.runStartedAt = time.Now().Add(-15 * time.Second)
+	m.specState = specflow.State{
+		Active:        true,
+		FeatureName:   "todo-list-svelte-vite-modern-ui",
+		Phase:         specflow.PhaseClarification,
+		ExecutionMode: specflow.ExecutionModeAutonomous,
+		AutonomyState: specflow.AutonomyStateRunning,
+	}
+	m.missionView = MissionSnapshotView{
+		Workflow:      "specflow",
+		FeatureName:   "todo-list-svelte-vite-modern-ui",
+		Phase:         "clarification",
+		ExecutionMode: "autonomous",
+		AutonomyState: "running",
+		Summary:       "Clarifying mission",
+		ActiveAgent:   "orchestrator",
+		ActiveAgents:  []string{"orchestrator"},
+	}
+	m.timelineEntries = []TimelineEntry{
+		{Summary: "Clarifying mission", AgentID: "orchestrator", Level: "run"},
+	}
+	m.messages = []chatMessage{
+		{Role: "user", Content: "create a todo list app"},
+		{Role: "assistant", AgentID: "orchestrator", Content: "Autonomous mission is running."},
+	}
+	m.input.SetValue("/spec ")
+	m.refreshSlashMenu()
+
+	out := m.View()
+	for _, title := range []string{"Mission", "Timeline", "Task Graph", "Review Tray", "Chat", "Commands: /spec"} {
+		if !strings.Contains(out, title) {
+			t.Fatalf("expected %q to remain visible in dashboard output\n%s", title, out)
+		}
+	}
+	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
+	if len(lines) != m.height {
+		t.Fatalf("expected exact viewport height %d, got %d", m.height, len(lines))
+	}
+	for _, line := range lines {
+		if lipgloss.Width(line) != m.width {
+			t.Fatalf("expected exact viewport width %d, got %d: %q", m.width, lipgloss.Width(line), line)
+		}
+	}
+}
+
 func TestPatchPreviewRequiresConfirmationByDefault(t *testing.T) {
 	m := newTestModel()
 	preview := tools.ApplyPatchResult{
@@ -715,38 +981,341 @@ func TestPatchPreviewAutoApprovesWhenWorkspacePolicyAllows(t *testing.T) {
 	}
 }
 
-func TestView_LayoutOrder_ToolsDiffChat(t *testing.T) {
+func TestView_LayoutOrder_MissionReviewChat(t *testing.T) {
 	m := newTestModel()
 	m.width = 110
 	m.height = 34
+	m.missionView = MissionSnapshotView{
+		Workflow:      "specflow",
+		FeatureName:   "todo-app",
+		Phase:         "executing",
+		ExecutionMode: "autonomous",
+		Summary:       "Implementing task 2.1",
+	}
 	out := m.View()
 
-	toolsIdx := strings.Index(out, "Tools")
-	diffIdx := strings.Index(out, "Diff Preview")
+	missionIdx := strings.Index(out, "Mission")
+	timelineIdx := strings.Index(out, "Timeline")
+	reviewIdx := strings.Index(out, "Review Tray")
 	chatIdx := strings.Index(out, "Chat")
-	if toolsIdx < 0 || diffIdx < 0 || chatIdx < 0 {
+	if missionIdx < 0 || timelineIdx < 0 || reviewIdx < 0 || chatIdx < 0 {
 		t.Fatalf("expected all panel titles in output")
 	}
-	if !(toolsIdx < diffIdx && diffIdx < chatIdx) {
-		t.Fatalf("expected order Tools -> Diff -> Chat, got indices tools=%d diff=%d chat=%d", toolsIdx, diffIdx, chatIdx)
+	if !(missionIdx < timelineIdx && timelineIdx < reviewIdx && reviewIdx < chatIdx) {
+		t.Fatalf("expected order Mission -> Timeline -> Review -> Chat, got mission=%d timeline=%d review=%d chat=%d", missionIdx, timelineIdx, reviewIdx, chatIdx)
 	}
 }
 
-func TestView_DiffCollapsedWhenNotNeeded(t *testing.T) {
+func TestView_ReviewTrayShowsIdleStateWhenNothingPending(t *testing.T) {
 	m := newTestModel()
 	m.width = 110
 	m.height = 34
-	m.focusPanel = panelChat
+	m.focusPanel = moduleMission
 	m.pendingConfirmID = ""
 	m.pendingConfirmTool = ""
 	m.diffLines = []string{"No diff preview."}
 
 	out := m.View()
-	if !strings.Contains(out, "Diff Preview [collapsed]") {
-		t.Fatalf("expected collapsed diff panel title")
+	if !strings.Contains(out, "Review Tray") {
+		t.Fatalf("expected review tray section")
 	}
-	if !strings.Contains(out, "No pending diff. Panel collapsed.") {
-		t.Fatalf("expected collapsed diff panel body")
+	if !strings.Contains(out, "No approvals pending.") {
+		t.Fatalf("expected idle review tray body")
+	}
+}
+
+func TestView_EscalationIsShownInsideMissionInsteadOfSeparatePanel(t *testing.T) {
+	m := newTestModel()
+	m.width = 140
+	m.height = 34
+	m.missionView = MissionSnapshotView{
+		Workflow:      "specflow",
+		FeatureName:   "todo-app",
+		Phase:         "executing",
+		ExecutionMode: "autonomous",
+		AutonomyState: "escalation_pending",
+		Summary:       "Execution blocked",
+	}
+	m.escalationView = EscalationView{
+		Active:    true,
+		Kind:      "tool_failure",
+		Message:   "repeated tool failure loop detected for apply_patch",
+		TaskID:    "3.2",
+		CreatedAt: time.Now().UTC(),
+	}
+
+	out := m.View()
+	if !strings.Contains(out, "🚨 Escalation pending") {
+		t.Fatalf("expected escalation banner inside mission, got %q", out)
+	}
+	if strings.Contains(out, "Escalation since") {
+		t.Fatalf("expected dedicated escalation panel to be removed, got %q", out)
+	}
+}
+
+func TestRenderRolesPanel_UsesCompactIdleSummary(t *testing.T) {
+	m := newTestModel()
+	out := m.renderRolesPanel(56, 10)
+	if strings.Contains(out, "Waiting for assignment") {
+		t.Fatalf("expected compact idle summary, got %q", out)
+	}
+	if !strings.Contains(out, idleRoleSummary) {
+		t.Fatalf("expected idle summary %q, got %q", idleRoleSummary, out)
+	}
+}
+
+func TestRenderRolesPanel_HighlightsActiveRole(t *testing.T) {
+	m := newTestModel()
+	m.roleCards["editor"] = RoleCardState{
+		ID:      "editor",
+		Status:  "run",
+		Summary: "Implementing task 2.1",
+		Active:  true,
+	}
+
+	out := m.renderRolesPanel(64, 10)
+	if !strings.Contains(out, "roles=6 active=1") {
+		t.Fatalf("expected active count meta, got %q", out)
+	}
+	if !strings.Contains(out, "> editor") {
+		t.Fatalf("expected active editor row, got %q", out)
+	}
+	if !strings.Contains(out, "Implementing task 2.1") {
+		t.Fatalf("expected active role summary, got %q", out)
+	}
+}
+
+func TestRenderRolesPanel_ShowsActiveModel(t *testing.T) {
+	m := newTestModel()
+	m.modelProvider = "openai"
+	m.modelName = "gpt-5.2"
+	m.currentRunAgent = "editor"
+	m.roleCards["editor"] = RoleCardState{
+		ID:      "editor",
+		Status:  "run",
+		Summary: "Implementing task 2.1",
+		Active:  true,
+	}
+
+	out := m.renderRolesPanel(72, 12)
+	if strings.Contains(out, "active model") {
+		t.Fatalf("expected model to render on the agent row, got %q", out)
+	}
+	if !strings.Contains(out, "> editor") || !strings.Contains(out, "openai/gpt-5.2") {
+		t.Fatalf("expected active model on editor row in swarm panel, got %q", out)
+	}
+}
+
+func TestRenderRolesPanel_DoesNotTrimRoleNameWhenSpaceExists(t *testing.T) {
+	m := newTestModel()
+	m.modelProvider = "openai"
+	m.modelName = "gpt-5.2"
+	m.currentRunAgent = "orchestrator"
+	m.roleCards["orchestrator"] = RoleCardState{
+		ID:      "orchestrator",
+		Status:  "run",
+		Summary: "Generating requirements",
+		Active:  true,
+	}
+
+	out := m.renderRolesPanel(96, 12)
+	if strings.Contains(out, "orchestr...") {
+		t.Fatalf("expected orchestrator label to fit without trimming, got %q", out)
+	}
+	if !strings.Contains(out, "> orchestrator") {
+		t.Fatalf("expected full orchestrator row, got %q", out)
+	}
+}
+
+func TestRenderMissionRibbon_HidesModelBadge(t *testing.T) {
+	m := newTestModel()
+	m.modelProvider = "openai"
+	m.modelName = "gpt-5.2"
+	m.width = 160
+
+	out := m.renderMissionRibbon(160)
+	if strings.Contains(out, "openai/gpt-5.2") {
+		t.Fatalf("expected mission ribbon to hide active model, got %q", out)
+	}
+}
+
+func TestRenderTaskGraphPanel_UsesCompactTaskRows(t *testing.T) {
+	m := newTestModel()
+	m.taskGraphView = TaskGraphView{
+		CurrentIDs: []string{"3.1"},
+		Progress: runtime.MissionProgress{
+			Total:      3,
+			Done:       1,
+			InProgress: 1,
+		},
+		Rows: []TaskRowView{
+			{ID: "1.0", Number: "1.0", Title: "Bootstrap app shell", Status: "done", AssignedRole: "editor"},
+			{ID: "3.1", Number: "3.1", Title: "Implement sqlite store", Status: "verifying", AssignedRole: "editor", WriteScope: []string{"internal/store/sqlite", "internal/store/repo"}, Verification: 2, SecurityCheck: true},
+			{ID: "3.2", Number: "3.2", Title: "Add sync retries", Status: "repairing", AssignedRole: "editor", WriteScope: []string{"internal/sync"}, Retries: 1, ReopenReason: "Reviewer requested retry backoff coverage"},
+		},
+	}
+
+	out := m.renderTaskGraphPanel(72, 14)
+	for _, noisy := range []string{"scope=internal/store/sqlite,internal/store/repo", "verify=2", "retries=1"} {
+		if strings.Contains(out, noisy) {
+			t.Fatalf("expected compact task meta, still found %q in %q", noisy, out)
+		}
+	}
+	for _, compact := range []string{"> 3.1", "verify", "c2", "scope:sqlite +1", "r1"} {
+		if !strings.Contains(out, compact) {
+			t.Fatalf("expected compact marker %q in %q", compact, out)
+		}
+	}
+}
+
+func TestRenderTaskGraphPanel_SummarizesLargeQueueWhenUnfocused(t *testing.T) {
+	m := newTestModel()
+	m.focusPanel = moduleMission
+	m.missionView.Summary = "Implementing the approved task plan"
+	rows := []TaskRowView{
+		{ID: "1", Number: "1", Title: "Blocked persistence migration", Status: "blocked", AssignedRole: "editor", ReopenReason: "migration contract mismatch"},
+	}
+	for i := 2; i <= 9; i++ {
+		rows = append(rows, TaskRowView{
+			ID:           fmt.Sprintf("%d", i),
+			Number:       fmt.Sprintf("%d", i),
+			Title:        fmt.Sprintf("Queued task %d with a long descriptive title", i),
+			Status:       "pending",
+			AssignedRole: "editor",
+		})
+	}
+	m.taskGraphView = TaskGraphView{
+		Progress: runtime.MissionProgress{Total: len(rows), Pending: len(rows) - 1, Blocked: 1},
+		Rows:     rows,
+	}
+
+	out := m.renderTaskGraphPanel(72, 14)
+	for _, want := range []string{"Focus:", "Blocked:", "Next up:", "+", "Queued task 2"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected summarized task graph output to contain %q, got %q", want, out)
+		}
+	}
+	if strings.Contains(out, "Queued task 9") {
+		t.Fatalf("expected later queued tasks to be summarized away, got %q", out)
+	}
+}
+
+func TestAppendWrappedDisplayLine_TimelineIndentIsStable(t *testing.T) {
+	line := colorizeTimelineLine("run", "04:28:07   ↳ [architect] Running tool write_file call_1")
+	indent := strings.Repeat(" ", len("04:28:07   ↳ [architect] "))
+	wrapped := appendWrappedDisplayLine(nil, line, 26, indent)
+	if len(wrapped) < 2 {
+		t.Fatalf("expected wrapped output, got %#v", wrapped)
+	}
+	expectedIndent := strings.Repeat(" ", 26/3)
+	for i, got := range wrapped {
+		if lipgloss.Width(got) > 26 {
+			t.Fatalf("expected wrapped line width <= 26, got %d: %q", lipgloss.Width(got), got)
+		}
+		if i > 0 && !strings.HasPrefix(got, expectedIndent) {
+			t.Fatalf("expected continuation indent %q on line %d, got %q", expectedIndent, i, got)
+		}
+	}
+}
+
+func TestMissionEventUpdatesDashboardAndTimeline(t *testing.T) {
+	m := newTestModel()
+
+	m = mustUpdate(t, m, runtimeEventMsg{
+		event: runtime.Event{
+			Type: runtime.EventTypeMission,
+			Mission: &runtime.MissionUpdate{
+				Workflow:          "specflow",
+				FeatureName:       "todo-app",
+				Phase:             "executing",
+				AutonomyState:     "running",
+				Kind:              "task_execute",
+				Summary:           "Implementing task 2.1",
+				Detail:            "Build sqlite repository",
+				CurrentTaskIDs:    []string{"2.1"},
+				CurrentTaskTitles: []string{"Build sqlite repository"},
+				ActiveAgent:       "editor",
+				ActiveAgents:      []string{"orchestrator", "editor"},
+				Progress: runtime.MissionProgress{
+					Total:      6,
+					Done:       1,
+					InProgress: 1,
+					Pending:    4,
+				},
+			},
+		},
+	})
+
+	if m.missionView.FeatureName != "todo-app" {
+		t.Fatalf("expected mission feature to update, got %q", m.missionView.FeatureName)
+	}
+	if len(m.timelineEntries) != 1 {
+		t.Fatalf("expected one timeline entry, got %d", len(m.timelineEntries))
+	}
+	if got := m.timelineEntries[0].Summary; got != "Implementing task 2.1" {
+		t.Fatalf("unexpected timeline summary: %q", got)
+	}
+	if m.roleCards["editor"].Summary != "Implementing task 2.1" {
+		t.Fatalf("expected editor role card to reflect mission summary, got %#v", m.roleCards["editor"])
+	}
+}
+
+func TestMissionHeartbeatDeduplicatesTimeline(t *testing.T) {
+	m := newTestModel()
+	msg := runtimeEventMsg{
+		event: runtime.Event{
+			Type: runtime.EventTypeMission,
+			Mission: &runtime.MissionUpdate{
+				Workflow:      "specflow",
+				FeatureName:   "todo-app",
+				Phase:         "executing",
+				AutonomyState: "running",
+				Kind:          "heartbeat",
+				Summary:       "Implementing task 2.1",
+				ActiveAgent:   "editor",
+			},
+		},
+	}
+
+	m = mustUpdate(t, m, msg)
+	m = mustUpdate(t, m, msg)
+	if len(m.timelineEntries) != 1 {
+		t.Fatalf("expected deduplicated heartbeat timeline, got %d entries", len(m.timelineEntries))
+	}
+}
+
+func TestSpecStatusDoesNotDuplicateTimelineEntry(t *testing.T) {
+	m := newTestModel()
+
+	m = mustUpdate(t, m, runtimeEventMsg{
+		event: runtime.Event{
+			Type:    runtime.EventTypeStatus,
+			AgentID: "orchestrator",
+			Message: "[spec todo/clarification] Clarification complete. Generating requirements.",
+		},
+	})
+
+	if len(m.timelineEntries) != 0 {
+		t.Fatalf("expected spec status to avoid standalone timeline duplication, got %d entries", len(m.timelineEntries))
+	}
+}
+
+func TestFocusShortcutsSwitchMissionModules(t *testing.T) {
+	m := newTestModel()
+	if m.focusPanel != moduleMission {
+		t.Fatalf("expected mission module focus by default, got %d", m.focusPanel)
+	}
+	m = mustUpdate(t, m, tea.KeyMsg{Type: tea.KeyTab})
+	if m.focusPanel != moduleTimeline {
+		t.Fatalf("expected timeline focus after tab, got %d", m.focusPanel)
+	}
+	m = mustUpdate(t, m, tea.KeyMsg{Type: tea.KeyTab})
+	if m.focusPanel != moduleTaskGraph {
+		t.Fatalf("expected task graph focus after second tab, got %d", m.focusPanel)
+	}
+	m = mustUpdate(t, m, tea.KeyMsg{Type: tea.KeyShiftTab})
+	if m.focusPanel != moduleTimeline {
+		t.Fatalf("expected shift+tab to move back to timeline, got %d", m.focusPanel)
 	}
 }
 
