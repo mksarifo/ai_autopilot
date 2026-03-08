@@ -27,6 +27,7 @@ type Controller struct {
 	armedByWorkspace        map[string]bool
 	selectedFeatureByWS     map[string]string
 	runningOpByWorkspace    map[string]bool
+	missionOpsByWorkspace   map[string]*missionOperationState
 	maxTaskAttemptsPerTask  int
 	maxParallelTaskWorkers  int
 	maxParallelSpawnByAgent map[string]int
@@ -47,6 +48,7 @@ func NewControllerWithOptions(rt *runtime.Runtime, repoRoot string, logger *logg
 		armedByWorkspace:        make(map[string]bool),
 		selectedFeatureByWS:     make(map[string]string),
 		runningOpByWorkspace:    make(map[string]bool),
+		missionOpsByWorkspace:   make(map[string]*missionOperationState),
 		maxTaskAttemptsPerTask:  opts.MaxTaskRetries,
 		maxParallelTaskWorkers:  opts.SwarmWidth,
 		maxParallelSpawnByAgent: map[string]int{agents.AgentEditor: 1},
@@ -90,7 +92,7 @@ func (c *Controller) logDebug(msg string, fields ...logging.Field) {
 	}
 }
 
-func (c *Controller) emitStatus(out chan<- runtime.Event, phase Phase, feature string, message string) {
+func (c *Controller) emitStatus(out chan<- runtime.Event, workspaceRel string, phase Phase, feature string, message string) {
 	if out == nil {
 		return
 	}
@@ -101,6 +103,7 @@ func (c *Controller) emitStatus(out chan<- runtime.Event, phase Phase, feature s
 		prefix = fmt.Sprintf("[spec %s] %s", phase, prefix)
 	}
 	out <- runtime.Event{Type: runtime.EventTypeStatus, AgentID: agents.AgentOrchestrator, Message: prefix}
+	c.emitMissionSummary(out, workspaceRel, feature, string(phase), "status", strings.TrimSpace(message), "", agents.AgentOrchestrator)
 }
 
 func (c *Controller) runOperation(ctx context.Context, workspace string, fn func(chan<- runtime.Event) error) (<-chan runtime.Event, error) {
@@ -111,14 +114,27 @@ func (c *Controller) runOperation(ctx context.Context, workspace string, fn func
 		return nil, fmt.Errorf("a spec operation is already running for workspace %q", workspace)
 	}
 	c.runningOpByWorkspace[workspace] = true
+	c.missionOpsByWorkspace[workspace] = &missionOperationState{}
 	c.mu.Unlock()
 
 	ch := make(chan runtime.Event, 64)
 	go func() {
-		defer close(ch)
+		done := make(chan struct{})
+		var heartbeatWG sync.WaitGroup
+		heartbeatWG.Add(1)
+		go func() {
+			defer heartbeatWG.Done()
+			c.runMissionHeartbeat(done, ch, workspace)
+		}()
+		defer func() {
+			close(done)
+			heartbeatWG.Wait()
+			close(ch)
+		}()
 		defer func() {
 			c.mu.Lock()
 			delete(c.runningOpByWorkspace, workspace)
+			delete(c.missionOpsByWorkspace, workspace)
 			c.mu.Unlock()
 		}()
 		if err := fn(ch); err != nil {
@@ -270,22 +286,24 @@ func (c *Controller) Start(ctx context.Context, workspace, prompt string) (<-cha
 		} else if !errors.Is(err, os.ErrNotExist) {
 			c.mu.Unlock()
 			return nil, fmt.Errorf("read workflow state for feature %q: %w", preferred, err)
-		} else {
-			featureName = preferred
 		}
+		featureName = preferred
 	}
+	c.mu.Unlock()
+
 	if featureName == "" {
+		baseName := c.suggestFeatureName(ctx, wsRel, prompt)
 		var allocErr error
-		featureName, allocErr = allocateFeatureName(workspaceRoot, prompt)
+		featureName, allocErr = allocateFeatureName(workspaceRoot, baseName)
 		if allocErr != nil {
-			c.mu.Unlock()
 			return nil, allocErr
 		}
 	}
 	if _, err := sanitizeFeatureName(featureName); err != nil {
-		c.mu.Unlock()
 		return nil, err
 	}
+
+	c.mu.Lock()
 	c.selectedFeatureByWS[wsRel] = featureName
 	statePath := workflowPath(workspaceRoot, featureName)
 	st := State{
@@ -337,8 +355,8 @@ func (c *Controller) Start(ctx context.Context, workspace, prompt string) (<-cha
 			return err
 		}
 		c.mu.Unlock()
-		c.emitStatus(out, PhaseClarification, featureName, "Clarification draft:\n"+compactForStatus(st.ClarifiedSummary))
-		c.emitStatus(out, PhaseClarification, featureName, "Clarification complete. Generating requirements.")
+		c.emitStatus(out, wsRel, PhaseClarification, featureName, "Clarification draft:\n"+compactForStatus(st.ClarifiedSummary))
+		c.emitStatus(out, wsRel, PhaseClarification, featureName, "Clarification complete. Generating requirements.")
 		return c.generateRequirements(ctx, out, workspaceRoot, wsRel, featureName)
 	})
 }
@@ -361,7 +379,7 @@ func (c *Controller) Resume(ctx context.Context, workspace string) (<-chan runti
 			resumePhase = inferResumePhaseFromArtifacts(workspaceRoot, st.FeatureName)
 		}
 		if st.Phase == PhaseClarification && !st.AwaitingFeedback {
-			c.emitStatus(out, PhaseClarification, st.FeatureName, "Resuming from clarification. Generating requirements.")
+			c.emitStatus(out, wsRel, PhaseClarification, st.FeatureName, "Resuming from clarification. Generating requirements.")
 			return c.generateRequirements(ctx, out, workspaceRoot, wsRel, st.FeatureName)
 		}
 		if st.ExecutionMode == ExecutionModeAutonomous {
@@ -371,11 +389,11 @@ func (c *Controller) Resume(ctx context.Context, workspace string) (<-chan runti
 					return err
 				}
 				if !resumed {
-					c.emitStatus(out, st.Phase, st.FeatureName, "Autonomous workflow is awaiting escalation handling: "+st.PendingEscalation.Message)
+					c.emitStatus(out, wsRel, st.Phase, st.FeatureName, "Autonomous workflow is awaiting escalation handling: "+st.PendingEscalation.Message)
 					return nil
 				}
 				resumePhase = inferResumePhaseFromArtifacts(workspaceRoot, st.FeatureName)
-				c.emitStatus(out, resumePhase, st.FeatureName, "Resuming autonomous execution after previous failure.")
+				c.emitStatus(out, wsRel, resumePhase, st.FeatureName, "Resuming autonomous execution after previous failure.")
 			}
 			if st.Phase == PhaseStopped {
 				switch resumePhase {
@@ -386,7 +404,7 @@ func (c *Controller) Resume(ctx context.Context, workspace string) (<-chan runti
 				case PhaseTasks:
 					return c.generateTasks(ctx, out, workspaceRoot, wsRel, st.FeatureName, "")
 				case PhaseCompleted:
-					c.emitStatus(out, PhaseCompleted, st.FeatureName, "All tasks are completed.")
+					c.emitStatus(out, wsRel, PhaseCompleted, st.FeatureName, "All tasks are completed.")
 					return nil
 				default:
 					return c.executeAutonomousTasksLoop(ctx, out, workspaceRoot, wsRel, st.FeatureName)
@@ -400,33 +418,33 @@ func (c *Controller) Resume(ctx context.Context, workspace string) (<-chan runti
 			case PhaseTasks, PhaseReadyToExecute, PhaseExecuting, PhaseStopped:
 				return c.executeAutonomousTasksLoop(ctx, out, workspaceRoot, wsRel, st.FeatureName)
 			case PhaseCompleted:
-				c.emitStatus(out, PhaseCompleted, st.FeatureName, "All tasks are completed.")
+				c.emitStatus(out, wsRel, PhaseCompleted, st.FeatureName, "All tasks are completed.")
 				return nil
 			}
 		}
 		switch {
 		case st.Armed || st.Phase == PhaseArmed:
-			c.emitStatus(out, PhaseArmed, st.FeatureName, "Spec mode is armed. Enter a prompt to start.")
+			c.emitStatus(out, wsRel, PhaseArmed, st.FeatureName, "Spec mode is armed. Enter a prompt to start.")
 			return nil
 		case st.AwaitingApproval:
-			c.emitStatus(out, st.Phase, st.FeatureName, reviewPendingMessage(st.Phase))
+			c.emitStatus(out, wsRel, st.Phase, st.FeatureName, reviewPendingMessage(st.Phase))
 			return nil
 		case st.AwaitingFeedback:
-			c.emitStatus(out, st.Phase, st.FeatureName, "Feedback pending. Enter a revision prompt.")
+			c.emitStatus(out, wsRel, st.Phase, st.FeatureName, "Feedback pending. Enter a revision prompt.")
 			return nil
 		case st.AwaitingStartConfirmation:
-			c.emitStatus(out, PhaseReadyToExecute, st.FeatureName, "Ready to execute tasks. Press Y to start development.")
+			c.emitStatus(out, wsRel, PhaseReadyToExecute, st.FeatureName, "Ready to execute tasks. Press Y to start development.")
 			return nil
 		case st.Phase == PhaseStopped:
 			switch resumePhase {
 			case PhaseRequirements:
-				c.emitStatus(out, PhaseRequirements, st.FeatureName, "Resuming stopped workflow. Regenerating requirements.")
+				c.emitStatus(out, wsRel, PhaseRequirements, st.FeatureName, "Resuming stopped workflow. Regenerating requirements.")
 				return c.generateRequirements(ctx, out, workspaceRoot, wsRel, st.FeatureName)
 			case PhaseDesign:
-				c.emitStatus(out, PhaseDesign, st.FeatureName, "Resuming stopped workflow. Regenerating design.")
+				c.emitStatus(out, wsRel, PhaseDesign, st.FeatureName, "Resuming stopped workflow. Regenerating design.")
 				return c.generateDesign(ctx, out, workspaceRoot, wsRel, st.FeatureName, "")
 			case PhaseTasks:
-				c.emitStatus(out, PhaseTasks, st.FeatureName, "Resuming stopped workflow. Regenerating tasks.")
+				c.emitStatus(out, wsRel, PhaseTasks, st.FeatureName, "Resuming stopped workflow. Regenerating tasks.")
 				return c.generateTasks(ctx, out, workspaceRoot, wsRel, st.FeatureName, "")
 			default:
 				return c.executeTasksLoop(ctx, out, workspaceRoot, wsRel, st.FeatureName)
@@ -434,10 +452,10 @@ func (c *Controller) Resume(ctx context.Context, workspace string) (<-chan runti
 		case st.Phase == PhaseExecuting || st.Phase == PhaseReadyToExecute:
 			return c.executeTasksLoop(ctx, out, workspaceRoot, wsRel, st.FeatureName)
 		case st.Phase == PhaseCompleted:
-			c.emitStatus(out, PhaseCompleted, st.FeatureName, "All tasks are completed.")
+			c.emitStatus(out, wsRel, PhaseCompleted, st.FeatureName, "All tasks are completed.")
 			return nil
 		default:
-			c.emitStatus(out, st.Phase, st.FeatureName, "No resumable action in current state.")
+			c.emitStatus(out, wsRel, st.Phase, st.FeatureName, "No resumable action in current state.")
 			return nil
 		}
 	})
@@ -510,7 +528,7 @@ func (c *Controller) Approve(ctx context.Context, workspace string) (<-chan runt
 				return err
 			}
 			c.mu.Unlock()
-			c.emitStatus(out, PhaseReadyToExecute, st.FeatureName, "Tasks approved. Press Y to start development or /spec stop to pause.")
+			c.emitStatus(out, wsRel, PhaseReadyToExecute, st.FeatureName, "Tasks approved. Press Y to start development or /spec stop to pause.")
 			return nil
 		default:
 			return fmt.Errorf("phase %s cannot be approved", st.Phase)
@@ -606,8 +624,8 @@ func (c *Controller) SubmitFeedback(ctx context.Context, workspace, feedback str
 				return err
 			}
 			c.mu.Unlock()
-			c.emitStatus(out, PhaseClarification, st.FeatureName, "Clarification draft:\n"+compactForStatus(latest.ClarifiedSummary))
-			c.emitStatus(out, PhaseClarification, st.FeatureName, "Clarification revised. Generating requirements.")
+			c.emitStatus(out, wsRel, PhaseClarification, st.FeatureName, "Clarification draft:\n"+compactForStatus(latest.ClarifiedSummary))
+			c.emitStatus(out, wsRel, PhaseClarification, st.FeatureName, "Clarification revised. Generating requirements.")
 			return c.generateRequirements(ctx, out, workspaceRoot, wsRel, st.FeatureName)
 		case PhaseRequirements:
 			return c.generateRequirements(ctx, out, workspaceRoot, wsRel, st.FeatureName, feedback)
@@ -687,13 +705,13 @@ func (c *Controller) generateRequirements(ctx context.Context, out chan<- runtim
 	}
 	c.mu.Unlock()
 	if latest.ExecutionMode == ExecutionModeAutonomous {
-		c.emitStatus(out, PhaseRequirements, featureName, "Requirements ready. Generating design.")
+		c.emitStatus(out, wsRel, PhaseRequirements, featureName, "Requirements ready. Generating design.")
 		return c.generateDesign(ctx, out, workspaceRoot, wsRel, featureName, "")
 	}
 	if strings.TrimSpace(fb) != "" {
-		c.emitStatus(out, PhaseRequirements, featureName, "Feedback applied to requirements.md. Requirements ready. Press Y to approve or N to revise.")
+		c.emitStatus(out, wsRel, PhaseRequirements, featureName, "Feedback applied to requirements.md. Requirements ready. Press Y to approve or N to revise.")
 	} else {
-		c.emitStatus(out, PhaseRequirements, featureName, "Requirements ready. Press Y to approve or N to revise.")
+		c.emitStatus(out, wsRel, PhaseRequirements, featureName, "Requirements ready. Press Y to approve or N to revise.")
 	}
 	return nil
 }
@@ -740,13 +758,13 @@ func (c *Controller) generateDesign(ctx context.Context, out chan<- runtime.Even
 	}
 	c.mu.Unlock()
 	if latest.ExecutionMode == ExecutionModeAutonomous {
-		c.emitStatus(out, PhaseDesign, featureName, "Design ready. Generating tasks.")
+		c.emitStatus(out, wsRel, PhaseDesign, featureName, "Design ready. Generating tasks.")
 		return c.generateTasks(ctx, out, workspaceRoot, wsRel, featureName, "")
 	}
 	if strings.TrimSpace(feedback) != "" {
-		c.emitStatus(out, PhaseDesign, featureName, "Feedback applied to design.md. Design ready. Press Y to approve or N to revise.")
+		c.emitStatus(out, wsRel, PhaseDesign, featureName, "Feedback applied to design.md. Design ready. Press Y to approve or N to revise.")
 	} else {
-		c.emitStatus(out, PhaseDesign, featureName, "Design ready. Press Y to approve or N to revise.")
+		c.emitStatus(out, wsRel, PhaseDesign, featureName, "Design ready. Press Y to approve or N to revise.")
 	}
 	return nil
 }
@@ -805,13 +823,13 @@ func (c *Controller) generateTasks(ctx context.Context, out chan<- runtime.Event
 		return err
 	}
 	if latest.ExecutionMode == ExecutionModeAutonomous {
-		c.emitStatus(out, PhaseTasks, featureName, "Task graph ready. Starting autonomous execution.")
+		c.emitStatus(out, wsRel, PhaseTasks, featureName, "Task graph ready. Starting autonomous execution.")
 		return c.executeAutonomousTasksLoop(ctx, out, workspaceRoot, wsRel, featureName)
 	}
 	if strings.TrimSpace(feedback) != "" {
-		c.emitStatus(out, PhaseTasks, featureName, "Feedback applied to tasks.md. Tasks ready. Press Y to approve or N to revise.")
+		c.emitStatus(out, wsRel, PhaseTasks, featureName, "Feedback applied to tasks.md. Tasks ready. Press Y to approve or N to revise.")
 	} else {
-		c.emitStatus(out, PhaseTasks, featureName, "Tasks ready. Press Y to approve or N to revise.")
+		c.emitStatus(out, wsRel, PhaseTasks, featureName, "Tasks ready. Press Y to approve or N to revise.")
 	}
 	return nil
 }
@@ -867,7 +885,7 @@ func (c *Controller) generateDocWithValidation(
 				logging.F("attempt", attempt),
 				logging.F("err", err),
 			)
-			c.emitStatus(out, phase, featureName, fmt.Sprintf("generation failed (attempt %d/%d): %v", attempt, c.maxDocValidationRepairs, err))
+			c.emitStatus(out, workspaceRel, phase, featureName, fmt.Sprintf("generation failed (attempt %d/%d): %v", attempt, c.maxDocValidationRepairs, err))
 			prompt = buildDocRepairPrompt(phase, basePrompt, docRel, writePrefix, err, attempt)
 			continue
 		}
@@ -902,7 +920,7 @@ func (c *Controller) generateDocWithValidation(
 				logging.F("attempt", attempt),
 				logging.F("err", err),
 			)
-			c.emitStatus(out, phase, featureName, fmt.Sprintf("validation failed (attempt %d/%d): %v", attempt, c.maxDocValidationRepairs, err))
+			c.emitStatus(out, workspaceRel, phase, featureName, fmt.Sprintf("validation failed (attempt %d/%d): %v", attempt, c.maxDocValidationRepairs, err))
 			prompt = buildDocRepairPrompt(phase, basePrompt, docRel, writePrefix, err, attempt)
 			continue
 		}
@@ -951,7 +969,20 @@ func buildDocRepairPrompt(phase Phase, basePrompt, docRel, writePrefix string, c
 		b.WriteString("- tasks.md must start with '# Implementation Plan'.\n")
 		b.WriteString("- Use only checkbox numbered lines in canonical format: '- [ ] 1. ...' and '- [ ] 1.1 ...'.\n")
 		b.WriteString("- Include at least 12 coding tasks, each with implementation detail bullets and '_Requirements: ..._' line.\n")
+		b.WriteString("- Include at least 6 real subtask checkbox lines numbered like 1.1, 1.2, 2.1.\n")
 		b.WriteString("- Include [parallel:<group>] tags for independent tasks.\n")
+		b.WriteString("- Deployment/config/build tasks are allowed; do not include marketing, user training, UAT, or manual user-testing tasks.\n")
+		errText := strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", cause)))
+		switch {
+		case strings.Contains(errText, "invalid requirements reference format"), strings.Contains(errText, "missing requirements reference"):
+			b.WriteString("- Every task block must include a requirements line in this exact form: '  - _Requirements: 1, 2.3_'.\n")
+			b.WriteString("- Requirements references may use top-level numbers (1, 2) and dotted numbers (2.3), comma-separated.\n")
+		case strings.Contains(errText, "at least 6 subtasks"):
+			b.WriteString("- Rewrite the task list into a mixed hierarchy with parent tasks and checkbox subtasks.\n")
+			b.WriteString("- The file must literally contain numbered checkbox lines like '- [ ] 1.1 ...' and '- [ ] 2.1 ...'.\n")
+		case strings.Contains(errText, "non-coding activity"):
+			b.WriteString("- Remove non-coding work items such as marketing, training, UAT, and manual user testing.\n")
+		}
 	}
 	b.WriteString("After write_file succeeds, return final envelope.\n")
 	return b.String()
@@ -1013,6 +1044,7 @@ func (c *Controller) executeTasksLoop(ctx context.Context, out chan<- runtime.Ev
 				}
 				c.emitStatus(
 					out,
+					wsRel,
 					PhaseExecuting,
 					featureName,
 					fmt.Sprintf("Recovered %d stale in-progress task marker(s); resuming execution.", len(inProgress)),
@@ -1035,7 +1067,7 @@ func (c *Controller) executeTasksLoop(ctx context.Context, out chan<- runtime.Ev
 				return err
 			}
 			c.mu.Unlock()
-			c.emitStatus(out, PhaseCompleted, featureName, "All tasks completed.")
+			c.emitStatus(out, wsRel, PhaseCompleted, featureName, "All tasks completed.")
 			return nil
 		}
 		batch := selectExecutionBatch(items)
@@ -1071,13 +1103,13 @@ func (c *Controller) executeTasksLoop(ctx context.Context, out chan<- runtime.Ev
 		c.mu.Unlock()
 
 		if len(batch) == 1 {
-			c.emitStatus(out, PhaseExecuting, featureName, fmt.Sprintf("Executing task %s: %s", batch[0].Number, batch[0].Title))
+			c.emitStatus(out, wsRel, PhaseExecuting, featureName, fmt.Sprintf("Executing task %s: %s", batch[0].Number, batch[0].Title))
 		} else {
 			group := strings.TrimSpace(batch[0].ParallelGroup)
 			if group == "" {
 				group = "batch"
 			}
-			c.emitStatus(out, PhaseExecuting, featureName, fmt.Sprintf("Executing parallel tasks [%s]: %s", group, joinTaskNumbers(batch)))
+			c.emitStatus(out, wsRel, PhaseExecuting, featureName, fmt.Sprintf("Executing parallel tasks [%s]: %s", group, joinTaskNumbers(batch)))
 		}
 		results := c.runTaskBatch(ctx, out, workspaceRoot, wsRel, featureName, agents.AgentEditor, reqRel, designRel, tasksRel, batch)
 
@@ -1095,7 +1127,7 @@ func (c *Controller) executeTasksLoop(ctx context.Context, out chan<- runtime.Ev
 				return c.markFailed(workspaceRoot, wsRel, featureName, PhaseExecuting, err)
 			}
 			succeeded = append(succeeded, res.Task.Number)
-			c.emitStatus(out, PhaseExecuting, featureName, fmt.Sprintf("Completed task %s", res.Task.Number))
+			c.emitStatus(out, wsRel, PhaseExecuting, featureName, fmt.Sprintf("Completed task %s", res.Task.Number))
 		}
 
 		c.mu.Lock()
@@ -1259,6 +1291,7 @@ func (c *Controller) runTaskWithRetry(
 			if delay := transientTaskRetryDelay(runErr); delay > 0 {
 				c.emitStatus(
 					out,
+					wsRel,
 					PhaseExecuting,
 					featureName,
 					fmt.Sprintf("Task %s hit transient model/provider failure; retrying in %s (%d/%d)", task.Number, delay.Round(time.Second), attempts, c.maxTaskAttemptsPerTask),
@@ -1274,6 +1307,7 @@ func (c *Controller) runTaskWithRetry(
 			}
 			c.emitStatus(
 				out,
+				wsRel,
 				PhaseExecuting,
 				featureName,
 				fmt.Sprintf("Task %s failed; retrying (%d/%d)", task.Number, attempts, c.maxTaskAttemptsPerTask),
@@ -1531,7 +1565,7 @@ func (c *Controller) runClarification(
 			)
 			return "", err
 		}
-		c.emitStatus(out, PhaseClarification, "", "orchestrator emitted disallowed tool_call during clarification; using deterministic clarification fallback")
+		c.emitStatus(out, workspaceRel, PhaseClarification, "", "orchestrator emitted disallowed tool_call during clarification; using deterministic clarification fallback")
 		c.logDebug(
 			"spec_clarification_run_fallback",
 			logging.F("workspace", workspaceRel),
@@ -1540,7 +1574,7 @@ func (c *Controller) runClarification(
 		)
 		return synthesizeClarification(initialPrompt, previousSummary, feedback), nil
 	}
-	c.emitStatus(out, PhaseClarification, "", "orchestrator attempted forbidden delegation; using deterministic clarification fallback")
+	c.emitStatus(out, workspaceRel, PhaseClarification, "", "orchestrator attempted forbidden delegation; using deterministic clarification fallback")
 	c.logDebug(
 		"spec_clarification_run_fallback",
 		logging.F("workspace", workspaceRel),
@@ -1548,6 +1582,33 @@ func (c *Controller) runClarification(
 		logging.F("err", err),
 	)
 	return synthesizeClarification(initialPrompt, previousSummary, feedback), nil
+}
+
+func (c *Controller) suggestFeatureName(ctx context.Context, workspaceRel, initialPrompt string) string {
+	fallback := slugifyFeatureName(initialPrompt)
+	prompt := buildFeatureNamePrompt(initialPrompt)
+	final, err := c.runAgent(ctx, nil, workspaceRel, agents.AgentOrchestrator, prompt, nil, nil, nil, true)
+	if err != nil {
+		c.logDebug(
+			"spec_feature_name_fallback",
+			logging.F("workspace", workspaceRel),
+			logging.F("reason", "model_error"),
+			logging.F("err", err),
+			logging.F("fallback", fallback),
+		)
+		return fallback
+	}
+	candidate := featureNameCandidateFromModel(final)
+	if candidate == "" {
+		c.logDebug(
+			"spec_feature_name_fallback",
+			logging.F("workspace", workspaceRel),
+			logging.F("reason", "empty_candidate"),
+			logging.F("fallback", fallback),
+		)
+		return fallback
+	}
+	return candidate
 }
 
 func isDelegationDisabledErr(err error) bool {

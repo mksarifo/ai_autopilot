@@ -298,3 +298,32 @@ func sanitizeFeatureName(input string) (string, error) {
 	}
 	return v, nil
 }
+
+func featureNameCandidateFromModel(raw string) string {
+	raw = strings.ReplaceAll(raw, "\r\n", "\n")
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(strings.Trim(line, "`\"'* "))
+		if line == "" {
+			continue
+		}
+		lower := strings.ToLower(line)
+		for _, prefix := range []string{"feature name", "name", "slug"} {
+			if strings.HasPrefix(lower, prefix) {
+				line = strings.TrimSpace(line[len(prefix):])
+				line = strings.TrimLeft(line, ":- ")
+				lower = strings.ToLower(line)
+				break
+			}
+		}
+		if idx := strings.Index(line, ":"); idx >= 0 && idx <= 24 {
+			line = strings.TrimSpace(line[idx+1:])
+		}
+		if line == "" {
+			continue
+		}
+		if sanitized, err := sanitizeFeatureName(line); err == nil {
+			return sanitized
+		}
+	}
+	return ""
+}

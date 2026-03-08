@@ -335,6 +335,21 @@ func buildClarificationPrompt(initialPrompt string, previousSummary string, feed
 	return b.String()
 }
 
+func buildFeatureNamePrompt(initialPrompt string) string {
+	var b strings.Builder
+	b.WriteString("Generate a short, accurate, repository-safe feature name slug for the orchestrator.\n")
+	b.WriteString("Return only the slug in a final response. Do not call any tool. Do not delegate.\n\n")
+	b.WriteString("User request:\n")
+	b.WriteString(strings.TrimSpace(initialPrompt))
+	b.WriteString("\n\nRules:\n")
+	b.WriteString("- Use lowercase ASCII words separated by single hyphens.\n")
+	b.WriteString("- Keep it short and specific, ideally 2 to 5 words.\n")
+	b.WriteString("- Prefer the most distinguishing domain or stack terms.\n")
+	b.WriteString("- Avoid generic filler such as feature, app, build, create, implement, or project unless essential.\n")
+	b.WriteString("- Do not include explanations, quotes, markdown, or punctuation beyond hyphens.\n")
+	return b.String()
+}
+
 func synthesizeClarification(initialPrompt, previousSummary, feedback string) string {
 	initialPrompt = strings.TrimSpace(initialPrompt)
 	previousSummary = strings.TrimSpace(previousSummary)
@@ -722,27 +737,6 @@ func clarificationQuestionPrompt(st State) string {
 	return fmt.Sprintf("Clarification question %d/%d: %s", idx+1, total, st.ClarificationQuestions[idx])
 }
 
-func formatClarificationAnswersFeedback(st State, latestAnswer string) string {
-	lines := make([]string, 0, len(st.ClarificationQuestions)+2)
-	lines = append(lines, "Clarification answers:")
-	if len(st.ClarificationQuestions) == 0 {
-		lines = append(lines, "- (none)")
-	} else {
-		for idx, q := range st.ClarificationQuestions {
-			answer := strings.TrimSpace(st.ClarificationAnswers[q])
-			if answer == "" && idx == st.ClarificationQuestionIdx-1 {
-				answer = strings.TrimSpace(latestAnswer)
-			}
-			if answer == "" {
-				answer = "(unanswered)"
-			}
-			lines = append(lines, fmt.Sprintf("%d. Q: %s", idx+1, q))
-			lines = append(lines, fmt.Sprintf("   A: %s", answer))
-		}
-	}
-	return strings.Join(lines, "\n")
-}
-
 func mergeClarificationWithAnswers(draft string, st State) string {
 	draft = strings.TrimSpace(draft)
 	var b strings.Builder
@@ -1012,7 +1006,9 @@ func buildTasksPrompt(requirementsPath, designPath, tasksPath string, feedback s
 	b.WriteString("- Each task must include implementation detail bullets\n")
 	b.WriteString("- Provide an exhaustive breakdown (at least 12 tasks)\n")
 	b.WriteString("- Include both top-level tasks and subtasks (e.g., 1 and 1.1)\n")
+	b.WriteString("- Include at least 6 real subtask checkbox lines numbered like 1.1, 1.2, 2.1.\n")
 	b.WriteString("- Mark independent tasks with [parallel:<group>] (or [p:<group>]) so runtime can execute them concurrently\n")
+	b.WriteString("- Keep the plan coding-only; deployment configuration/build scripts are allowed, but do not include marketing, user training, UAT, or manual user-testing tasks.\n")
 	b.WriteString("- Use format:\n")
 	b.WriteString("  - [ ] 1. Task title [parallel:foundation]\n")
 	b.WriteString("  - [ ] 1.1 Subtask title [parallel:foundation]\n")

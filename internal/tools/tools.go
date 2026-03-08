@@ -64,13 +64,6 @@ func (r *Registry) Names() []string {
 	return names
 }
 
-// MustRegister is a helper for package-level registration in init functions.
-func MustRegister(r *Registry, t Tool) {
-	if err := r.Register(t); err != nil {
-		panic(err)
-	}
-}
-
 // ResolvePath joins a user-supplied relative path against repoRoot and
 // ensures that the result stays within the repository.
 func ResolvePath(repoRoot, rel string) (string, error) {

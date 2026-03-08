@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -37,14 +38,14 @@ func normalizeToolCallArgs(raw json.RawMessage) (json.RawMessage, error) {
 			if err2 := json.Unmarshal([]byte(extracted), &parsed); err2 == nil {
 				rebuilt, err3 := json.Marshal(parsed)
 				if err3 == nil {
-					return json.RawMessage(rebuilt), nil
+					return rebuilt, nil
 				}
 			}
 		}
 		if salvaged, ok := salvageArgsFromBrokenPayload(payload); ok {
 			rebuilt, err2 := json.Marshal(salvaged)
 			if err2 == nil {
-				return json.RawMessage(rebuilt), nil
+				return rebuilt, nil
 			}
 		}
 		// If wrapper payload is malformed but wrapper includes additional explicit
@@ -53,13 +54,13 @@ func normalizeToolCallArgs(raw json.RawMessage) (json.RawMessage, error) {
 			delete(obj, "json")
 			rebuiltFallback, err2 := json.Marshal(obj)
 			if err2 == nil {
-				return json.RawMessage(rebuiltFallback), nil
+				return rebuiltFallback, nil
 			}
 		}
 		if inferredPath := inferStandalonePathPayload(payload); inferredPath != "" {
 			rebuilt, err2 := json.Marshal(map[string]any{"path": inferredPath})
 			if err2 == nil {
-				return json.RawMessage(rebuilt), nil
+				return rebuilt, nil
 			}
 		}
 		return nil, fmt.Errorf(`tool_call args field "json" must contain a JSON object: %w`, err)
@@ -68,7 +69,7 @@ func normalizeToolCallArgs(raw json.RawMessage) (json.RawMessage, error) {
 	if err != nil {
 		return nil, fmt.Errorf("re-encode normalized tool args: %w", err)
 	}
-	return json.RawMessage(rebuilt), nil
+	return rebuilt, nil
 }
 
 func extractFirstJSONObject(s string) (string, bool) {
@@ -324,6 +325,8 @@ func canonicalizeToolArgs(toolName string, raw json.RawMessage, promptHint, _ st
 		return canonicalizeWriteFileArgs(raw, promptHint)
 	case "apply_patch":
 		return canonicalizeApplyPatchArgs(raw)
+	case "run_cmd":
+		return canonicalizeRunCmdArgs(raw)
 	default:
 		return raw, nil
 	}
@@ -359,7 +362,7 @@ func canonicalizeReadFileArgs(raw json.RawMessage, promptHint string) (json.RawM
 	if err != nil {
 		return nil, fmt.Errorf("encode canonical read_file args: %w", err)
 	}
-	return json.RawMessage(rebuilt), nil
+	return rebuilt, nil
 }
 
 func canonicalizeWriteFileArgs(raw json.RawMessage, promptHint string) (json.RawMessage, error) {
@@ -412,7 +415,7 @@ func canonicalizeWriteFileArgs(raw json.RawMessage, promptHint string) (json.Raw
 	if err != nil {
 		return nil, fmt.Errorf("encode canonical write_file args: %w", err)
 	}
-	return json.RawMessage(rebuilt), nil
+	return rebuilt, nil
 }
 
 func canonicalizeApplyPatchArgs(raw json.RawMessage) (json.RawMessage, error) {
@@ -490,7 +493,53 @@ func canonicalizeApplyPatchArgs(raw json.RawMessage) (json.RawMessage, error) {
 	if err != nil {
 		return nil, fmt.Errorf("encode canonical apply_patch args: %w", err)
 	}
-	return json.RawMessage(rebuilt), nil
+	return rebuilt, nil
+}
+
+func canonicalizeRunCmdArgs(raw json.RawMessage) (json.RawMessage, error) {
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return nil, fmt.Errorf("decode run_cmd args: %w", err)
+	}
+
+	command, commandFound := firstCommandValue(obj, "command", "cmd", "shell_command")
+	program := firstStringValue(obj, "program", "executable", "bin")
+	if !commandFound && program != "" {
+		command = []string{program}
+		if extraArgs, ok := firstStringSliceValue(obj, "args", "arguments"); ok {
+			command = append(command, extraArgs...)
+		}
+		commandFound = true
+	}
+	if commandFound {
+		obj["command"] = command
+	}
+
+	if dir := firstStringValue(obj, "dir", "cwd", "workdir", "work_dir"); dir != "" {
+		obj["dir"] = dir
+	}
+	if timeout, ok := firstIntValue(obj, "timeout_seconds", "timeout", "seconds"); ok && timeout > 0 {
+		obj["timeout_seconds"] = timeout
+	}
+
+	delete(obj, "cmd")
+	delete(obj, "shell_command")
+	delete(obj, "program")
+	delete(obj, "executable")
+	delete(obj, "bin")
+	delete(obj, "args")
+	delete(obj, "arguments")
+	delete(obj, "cwd")
+	delete(obj, "workdir")
+	delete(obj, "work_dir")
+	delete(obj, "timeout")
+	delete(obj, "seconds")
+
+	rebuilt, err := json.Marshal(obj)
+	if err != nil {
+		return nil, fmt.Errorf("encode canonical run_cmd args: %w", err)
+	}
+	return rebuilt, nil
 }
 
 var (
@@ -643,4 +692,86 @@ func firstBoolValue(obj map[string]any, keys ...string) (bool, bool) {
 		}
 	}
 	return false, false
+}
+
+func firstStringSliceValue(obj map[string]any, keys ...string) ([]string, bool) {
+	for _, k := range keys {
+		v, ok := obj[k]
+		if !ok {
+			continue
+		}
+		switch t := v.(type) {
+		case []any:
+			out := make([]string, 0, len(t))
+			for _, raw := range t {
+				s, ok := raw.(string)
+				if !ok {
+					out = nil
+					break
+				}
+				s = strings.TrimSpace(s)
+				if s == "" {
+					continue
+				}
+				out = append(out, s)
+			}
+			if len(out) > 0 {
+				return out, true
+			}
+		case []string:
+			out := make([]string, 0, len(t))
+			for _, s := range t {
+				s = strings.TrimSpace(s)
+				if s == "" {
+					continue
+				}
+				out = append(out, s)
+			}
+			if len(out) > 0 {
+				return out, true
+			}
+		case string:
+			fields := strings.Fields(strings.TrimSpace(t))
+			if len(fields) > 0 {
+				return fields, true
+			}
+		}
+	}
+	return nil, false
+}
+
+func firstCommandValue(obj map[string]any, keys ...string) ([]string, bool) {
+	if parts, ok := firstStringSliceValue(obj, keys...); ok {
+		return parts, true
+	}
+	return nil, false
+}
+
+func firstIntValue(obj map[string]any, keys ...string) (int, bool) {
+	for _, k := range keys {
+		v, ok := obj[k]
+		if !ok {
+			continue
+		}
+		switch t := v.(type) {
+		case float64:
+			if t > 0 {
+				return int(t), true
+			}
+		case int:
+			if t > 0 {
+				return t, true
+			}
+		case string:
+			t = strings.TrimSpace(t)
+			if t == "" {
+				continue
+			}
+			n, err := strconv.Atoi(t)
+			if err == nil && n > 0 {
+				return n, true
+			}
+		}
+	}
+	return 0, false
 }

@@ -22,9 +22,8 @@ const (
 type RunMode string
 
 const (
-	RunModeNew     RunMode = "new"
-	RunModeUpdate  RunMode = "update"
-	RunModeExecute RunMode = "execute"
+	RunModeNew    RunMode = "new"
+	RunModeUpdate RunMode = "update"
 )
 
 type ExecutionMode string

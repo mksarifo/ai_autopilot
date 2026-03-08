@@ -67,6 +67,26 @@ const taskGraphVersion = 1
 
 var taskRequirementTokenPattern = regexp.MustCompile(`\d+(?:\.\d+)*`)
 var pathHintPattern = regexp.MustCompile(`(?i)([a-z0-9_.-]+(?:/[a-z0-9_.-]+)+|[a-z0-9_.-]+\.(?:go|ts|tsx|js|jsx|py|rs|java|kt|css|scss|json|yaml|yml|toml|md))`)
+var explicitPathFilePattern = regexp.MustCompile(`(?i)\.(?:go|ts|tsx|js|jsx|mjs|cjs|py|rs|java|kt|css|scss|json|yaml|yml|toml|md|sql|svelte|html)$`)
+
+var ambiguousTopLevelScopes = map[string]struct{}{
+	"api":        {},
+	"app":        {},
+	"apps":       {},
+	"client":     {},
+	"cmd":        {},
+	"components": {},
+	"docs":       {},
+	"internal":   {},
+	"lib":        {},
+	"pkg":        {},
+	"scripts":    {},
+	"server":     {},
+	"test":       {},
+	"tests":      {},
+	"ui":         {},
+	"web":        {},
+}
 
 func taskGraphPath(workspaceRoot, featureName string) string {
 	return filepath.Join(featureDir(workspaceRoot, featureName), "tasks.json")
@@ -83,6 +103,9 @@ func readTaskGraph(path string) (TaskGraph, error) {
 	}
 	if graph.Version <= 0 {
 		graph.Version = taskGraphVersion
+	}
+	if workspaceRoot := workspaceRootFromTaskGraphPath(path); workspaceRoot != "" {
+		sanitizeTaskGraphWriteScopes(workspaceRoot, &graph)
 	}
 	return graph, nil
 }
@@ -107,6 +130,36 @@ func writeTaskGraphAtomic(path string, graph TaskGraph) error {
 	return nil
 }
 
+func workspaceRootFromTaskGraphPath(path string) string {
+	dir := filepath.Dir(path)
+	featureDirName := filepath.Base(dir)
+	if featureDirName == "" || featureDirName == "." || featureDirName == string(filepath.Separator) {
+		return ""
+	}
+	specsDir := filepath.Dir(dir)
+	if filepath.Base(specsDir) != "specs" {
+		return ""
+	}
+	autopilotDir := filepath.Dir(specsDir)
+	if filepath.Base(autopilotDir) != ".autopilot" {
+		return ""
+	}
+	return filepath.Dir(autopilotDir)
+}
+
+func sanitizeTaskGraphWriteScopes(workspaceRoot string, graph *TaskGraph) {
+	if graph == nil || workspaceRoot == "" {
+		return
+	}
+	for i := range graph.Tasks {
+		recomputed := deriveTaskWriteScope(workspaceRoot, taskItem{Title: graph.Tasks[i].Title}, graph.Tasks[i].Details)
+		if len(recomputed) == 0 {
+			recomputed = []string{"."}
+		}
+		graph.Tasks[i].WriteScope = recomputed
+	}
+}
+
 func deriveTaskGraph(workspaceRoot, featureName, tasksContent string) (TaskGraph, error) {
 	items, lines := parseTaskItems(tasksContent)
 	if len(items) == 0 {
@@ -129,7 +182,7 @@ func deriveTaskGraph(workspaceRoot, featureName, tasksContent string) (TaskGraph
 			Details:          details,
 			Requirements:     parseRequirementRefs(item.Requirements),
 			ParallelGroup:    strings.TrimSpace(item.ParallelGroup),
-			WriteScope:       deriveTaskWriteScope(item, details),
+			WriteScope:       deriveTaskWriteScope(workspaceRoot, item, details),
 			AssignedRole:     deriveTaskRole(item, details),
 			Verification:     defaultVerificationSteps(workspaceRoot),
 			Status:           TaskNodePending,
@@ -221,7 +274,7 @@ func deriveTaskRole(item taskItem, details []string) string {
 	}
 }
 
-func deriveTaskWriteScope(item taskItem, details []string) []string {
+func deriveTaskWriteScope(workspaceRoot string, item taskItem, details []string) []string {
 	text := item.Title + "\n" + strings.Join(details, "\n")
 	matches := pathHintPattern.FindAllString(text, -1)
 	if len(matches) == 0 {
@@ -230,16 +283,12 @@ func deriveTaskWriteScope(item taskItem, details []string) []string {
 	out := make([]string, 0, len(matches))
 	seen := map[string]struct{}{}
 	for _, match := range matches {
-		scope := filepath.ToSlash(strings.TrimSpace(match))
-		if strings.Contains(scope, ".") && !strings.Contains(scope, "/") {
-			scope = "."
-		}
-		if idx := strings.LastIndex(scope, "/"); idx > 0 {
-			scope = scope[:idx]
-		}
-		scope = strings.Trim(scope, "/")
+		scope := inferWriteScope(match, workspaceRoot)
 		if scope == "" {
-			scope = "."
+			continue
+		}
+		if scope == "." {
+			return []string{"."}
 		}
 		if _, ok := seen[scope]; ok {
 			continue
@@ -247,8 +296,82 @@ func deriveTaskWriteScope(item taskItem, details []string) []string {
 		seen[scope] = struct{}{}
 		out = append(out, scope)
 	}
+	if len(out) == 0 {
+		return []string{"."}
+	}
 	sort.Strings(out)
 	return out
+}
+
+func inferWriteScope(match, workspaceRoot string) string {
+	candidate := filepath.ToSlash(strings.TrimSpace(match))
+	candidate = strings.Trim(candidate, "/")
+	if candidate == "" {
+		return ""
+	}
+	if strings.Contains(candidate, ".") && !strings.Contains(candidate, "/") {
+		return "."
+	}
+	if !strings.Contains(candidate, "/") {
+		return ""
+	}
+	if explicitPathFilePattern.MatchString(pathBase(candidate)) {
+		scope := normalizeTaskScopePath(filepath.ToSlash(filepath.Dir(candidate)))
+		if scope == "." || scope == "" {
+			return "."
+		}
+		if isAmbiguousTopLevelScope(scope) {
+			return "."
+		}
+		return scope
+	}
+	if workspaceRoot == "" {
+		return ""
+	}
+	dirCandidate := candidate
+	dirCandidate = normalizeTaskScopePath(dirCandidate)
+	full := filepath.Join(workspaceRoot, filepath.FromSlash(dirCandidate))
+	info, err := os.Stat(full)
+	if err != nil || !info.IsDir() {
+		return ""
+	}
+	if isAmbiguousTopLevelScope(dirCandidate) {
+		return "."
+	}
+	return dirCandidate
+}
+
+func normalizeTaskScopePath(scope string) string {
+	scope = strings.Trim(strings.TrimSpace(filepath.ToSlash(scope)), "/")
+	if scope == "" || scope == "." {
+		return "."
+	}
+	parts := strings.Split(scope, "/")
+	for i, part := range parts {
+		if strings.EqualFold(part, "src") {
+			return strings.Join(parts[:i+1], "/")
+		}
+	}
+	return scope
+}
+
+func pathBase(path string) string {
+	if idx := strings.LastIndex(path, "/"); idx >= 0 {
+		return path[idx+1:]
+	}
+	return path
+}
+
+func isAmbiguousTopLevelScope(scope string) bool {
+	scope = strings.Trim(strings.TrimSpace(filepath.ToSlash(scope)), "/")
+	if scope == "" || scope == "." {
+		return false
+	}
+	if strings.Contains(scope, "/") {
+		return false
+	}
+	_, ok := ambiguousTopLevelScopes[strings.ToLower(scope)]
+	return ok
 }
 
 func defaultVerificationSteps(workspaceRoot string) []VerificationStep {

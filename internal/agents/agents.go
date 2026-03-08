@@ -55,7 +55,7 @@ func BuiltinSpecs() map[string]Spec {
 				"After a successful delegate result, immediately return a final envelope and do not delegate the same prompt again. " +
 				"Do not call write_file, apply_patch, or run_cmd directly. " + writePolicyPrompt + " " + protocolPrompt,
 			AllowedTools: []string{"project_tree", "rg_search", "read_file", "delegate_agent"},
-			MaxSteps:     14,
+			MaxSteps:     140,
 			StepTimeout:  90 * time.Second,
 		},
 		AgentArchitect: {
@@ -64,7 +64,7 @@ func BuiltinSpecs() map[string]Spec {
 				"and implementation constraints grounded in the repository context. " +
 				"Prefer precise, implementation-ready guidance over generic architecture prose. " + protocolPrompt,
 			AllowedTools: []string{"project_tree", "rg_search", "read_file", "write_file", "apply_patch"},
-			MaxSteps:     8,
+			MaxSteps:     80,
 			StepTimeout:  90 * time.Second,
 		},
 		AgentEditor: {
@@ -72,7 +72,7 @@ func BuiltinSpecs() map[string]Spec {
 			SystemPrompt: "You are a code editing specialist. Use write_file to create new files and apply_patch to modify existing files. " +
 				"For existing files, avoid write_file overwrite unless the user explicitly asks for full replacement. " + writePolicyPrompt + " " + protocolPrompt,
 			AllowedTools: []string{"rg_search", "read_file", "write_file", "apply_patch", "project_tree"},
-			MaxSteps:     20,
+			MaxSteps:     200,
 			StepTimeout:  60 * time.Second,
 		},
 		AgentReviewer: {
@@ -81,7 +81,7 @@ func BuiltinSpecs() map[string]Spec {
 				"clarity, testing adequacy, and best practices. You are read-only and must not propose writes through tools. " +
 				"Return concrete findings and a clear approve or reopen decision. " + protocolPrompt,
 			AllowedTools: []string{"project_tree", "rg_search", "read_file"},
-			MaxSteps:     10,
+			MaxSteps:     100,
 			StepTimeout:  60 * time.Second,
 		},
 		AgentSecurityAnalyst: {
@@ -89,15 +89,15 @@ func BuiltinSpecs() map[string]Spec {
 			SystemPrompt: "You are the security analyst. Perform threat modeling, vulnerability analysis, and security review. " +
 				"You are read-only and must not perform file writes or shell commands. Return concrete security findings and a clear approve or reopen decision. " + protocolPrompt,
 			AllowedTools: []string{"project_tree", "rg_search", "read_file"},
-			MaxSteps:     10,
+			MaxSteps:     100,
 			StepTimeout:  60 * time.Second,
 		},
 		AgentTester: {
 			ID: AgentTester,
 			SystemPrompt: "You are the verification specialist. Run allowlisted commands, inspect output, and assess unit, integration, " +
 				"and coverage expectations for the current task. You may execute run_cmd but you should not modify files. " + protocolPrompt,
-			AllowedTools: []string{"run_cmd", "read_file", "project_tree"},
-			MaxSteps:     8,
+			AllowedTools: []string{"run_cmd"},
+			MaxSteps:     80,
 			StepTimeout:  45 * time.Second,
 		},
 	}

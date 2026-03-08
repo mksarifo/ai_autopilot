@@ -317,6 +317,28 @@ func (r *Runtime) executeWriteFileWithConflictRecovery(ctx context.Context, p lo
 	if err == nil {
 		return result, true, nil
 	}
+	if argsDecoded && isMissingParentDirError(err) && strings.TrimSpace(args.Path) != "" && !args.CreateDirs {
+		args.CreateDirs = true
+		retryRaw, marshalErr := json.Marshal(args)
+		if marshalErr != nil {
+			return nil, false, err
+		}
+		events <- Event{
+			Type:    EventTypeStatus,
+			AgentID: p.AgentID,
+			Message: fmt.Sprintf("auto-retrying write_file with create_dirs=true for %s", args.Path),
+		}
+		r.logWarn(
+			"write_file_parent_recovery",
+			logging.F("agent", p.AgentID),
+			logging.F("path", args.Path),
+		)
+		retryResult, retryErr := tool.Call(ctx, p.WorkspaceRoot, retryRaw)
+		if retryErr == nil {
+			return retryResult, true, nil
+		}
+		err = retryErr
+	}
 	if !isWriteConflictError(err) {
 		return nil, false, err
 	}
@@ -375,6 +397,14 @@ func isWriteConflictError(err error) bool {
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "already exists") && strings.Contains(msg, "overwrite=false")
+}
+
+func isMissingParentDirError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "parent directory does not exist")
 }
 
 func workspaceFileExists(workspaceRoot, relPath string) (bool, error) {
@@ -485,6 +515,58 @@ func splitForUnifiedDiff(s string) []string {
 	return strings.Split(s, "\n")
 }
 
+func isRecoverableApplyPatchError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(strings.TrimSpace(err.Error()))
+	return strings.Contains(msg, "parse diff:") ||
+		strings.Contains(msg, "diff must not be empty") ||
+		strings.Contains(msg, "validate patch:") ||
+		strings.Contains(msg, "context mismatch") ||
+		strings.Contains(msg, "remove mismatch")
+}
+
+func (r *Runtime) recoverApplyPatchDiff(
+	p loopParams,
+	callArgs json.RawMessage,
+	patchArgs tools.ApplyPatchArgs,
+	events chan<- Event,
+	reason string,
+) (json.RawMessage, tools.ApplyPatchArgs, bool, error) {
+	diff, targetPath, ok, err := synthesizeApplyPatchDiffFromArgs(callArgs, p.WorkspaceRoot)
+	if err != nil {
+		return nil, patchArgs, false, err
+	}
+	if !ok {
+		diff, targetPath, ok, err = synthesizeApplyPatchDiffFromLastWriteAttempt(p.State, p.AgentID, p.WorkspaceRoot)
+		if err != nil {
+			return nil, patchArgs, false, err
+		}
+	}
+	if !ok {
+		return callArgs, patchArgs, false, nil
+	}
+
+	patchArgs.Diff = diff
+	rebuilt, marshalErr := json.Marshal(patchArgs)
+	if marshalErr != nil {
+		return nil, patchArgs, false, fmt.Errorf("marshal synthesized apply_patch args: %w", marshalErr)
+	}
+	events <- Event{
+		Type:    EventTypeStatus,
+		AgentID: p.AgentID,
+		Message: fmt.Sprintf("apply_patch %s; synthesized full-file diff for %s", strings.TrimSpace(reason), targetPath),
+	}
+	r.logWarn(
+		"apply_patch_recovery",
+		logging.F("agent", p.AgentID),
+		logging.F("path", targetPath),
+		logging.F("reason", strings.TrimSpace(reason)),
+	)
+	return rebuilt, patchArgs, true, nil
+}
+
 func (r *Runtime) executeApplyPatchWithConfirmation(ctx context.Context, p loopParams, tool tools.Tool, call *ToolCallEnvelope, events chan<- Event) (any, bool, error) {
 	var patchArgs tools.ApplyPatchArgs
 	if err := json.Unmarshal(*call.Args, &patchArgs); err != nil {
@@ -492,33 +574,10 @@ func (r *Runtime) executeApplyPatchWithConfirmation(ctx context.Context, p loopP
 	}
 	callArgs := append(json.RawMessage(nil), (*call.Args)...)
 	if strings.TrimSpace(patchArgs.Diff) == "" {
-		diff, targetPath, ok, err := synthesizeApplyPatchDiffFromArgs(callArgs, p.WorkspaceRoot)
+		var err error
+		callArgs, patchArgs, _, err = r.recoverApplyPatchDiff(p, callArgs, patchArgs, events, "diff missing")
 		if err != nil {
 			return nil, false, err
-		}
-		if !ok {
-			diff, targetPath, ok, err = synthesizeApplyPatchDiffFromLastWriteAttempt(p.State, p.AgentID, p.WorkspaceRoot)
-			if err != nil {
-				return nil, false, err
-			}
-		}
-		if ok {
-			patchArgs.Diff = diff
-			rebuilt, marshalErr := json.Marshal(patchArgs)
-			if marshalErr != nil {
-				return nil, false, fmt.Errorf("marshal synthesized apply_patch args: %w", marshalErr)
-			}
-			callArgs = rebuilt
-			events <- Event{
-				Type:    EventTypeStatus,
-				AgentID: p.AgentID,
-				Message: fmt.Sprintf("apply_patch diff missing; synthesized full-file diff for %s", targetPath),
-			}
-			r.logWarn(
-				"apply_patch_recovery",
-				logging.F("agent", p.AgentID),
-				logging.F("path", targetPath),
-			)
 		}
 	}
 
@@ -536,6 +595,23 @@ func (r *Runtime) executeApplyPatchWithConfirmation(ctx context.Context, p loopP
 	}
 
 	preview, err := tool.Call(ctx, p.WorkspaceRoot, previewRaw)
+	if err != nil && isRecoverableApplyPatchError(err) {
+		var recovered bool
+		callArgs, patchArgs, recovered, err = r.recoverApplyPatchDiff(p, callArgs, patchArgs, events, "preview invalid")
+		if err != nil {
+			return nil, false, err
+		}
+		if recovered {
+			previewArgs = patchArgs
+			previewArgs.Apply = false
+			previewArgs.DryRun = true
+			previewRaw, err = json.Marshal(previewArgs)
+			if err != nil {
+				return nil, false, fmt.Errorf("marshal apply_patch preview args: %w", err)
+			}
+			preview, err = tool.Call(ctx, p.WorkspaceRoot, previewRaw)
+		}
+	}
 	if err != nil {
 		return nil, false, fmt.Errorf("apply_patch preview failed: %w", err)
 	}
@@ -560,6 +636,27 @@ func (r *Runtime) executeApplyPatchWithConfirmation(ctx context.Context, p loopP
 	}
 
 	applied, err := tool.Call(ctx, p.WorkspaceRoot, callArgs)
+	if err != nil && isRecoverableApplyPatchError(err) {
+		var recovered bool
+		callArgs, patchArgs, recovered, err = r.recoverApplyPatchDiff(p, callArgs, patchArgs, events, "apply invalid")
+		if err != nil {
+			return nil, false, err
+		}
+		if recovered {
+			previewArgs = patchArgs
+			previewArgs.Apply = false
+			previewArgs.DryRun = true
+			previewRaw, err = json.Marshal(previewArgs)
+			if err != nil {
+				return nil, false, fmt.Errorf("marshal apply_patch recovery preview args: %w", err)
+			}
+			preview, err = tool.Call(ctx, p.WorkspaceRoot, previewRaw)
+			if err != nil {
+				return nil, false, fmt.Errorf("apply_patch recovery preview failed: %w", err)
+			}
+			applied, err = tool.Call(ctx, p.WorkspaceRoot, callArgs)
+		}
+	}
 	if err != nil {
 		return nil, false, fmt.Errorf("apply_patch apply failed: %w", err)
 	}
@@ -834,24 +931,24 @@ func normalizeToolCallArgsForTool(toolName string, raw json.RawMessage) (json.Ra
 	case "write_file":
 		rebuilt, marshalErr := json.Marshal(map[string]any{"content": payload})
 		if marshalErr == nil {
-			return json.RawMessage(rebuilt), nil
+			return rebuilt, nil
 		}
 	case "apply_patch":
 		rebuilt, marshalErr := json.Marshal(map[string]any{"diff": payload})
 		if marshalErr == nil {
-			return json.RawMessage(rebuilt), nil
+			return rebuilt, nil
 		}
 	case "read_file":
 		if inferred := inferStandalonePathPayload(payload); inferred != "" {
 			rebuilt, marshalErr := json.Marshal(map[string]any{"path": inferred})
 			if marshalErr == nil {
-				return json.RawMessage(rebuilt), nil
+				return rebuilt, nil
 			}
 		}
 		if inferred, ok := inferPathFromPrompt(payload); ok {
 			rebuilt, marshalErr := json.Marshal(map[string]any{"path": inferred})
 			if marshalErr == nil {
-				return json.RawMessage(rebuilt), nil
+				return rebuilt, nil
 			}
 		}
 		// Let canonicalizers infer path from prompt hint when wrapper payload is prose.
@@ -860,13 +957,13 @@ func normalizeToolCallArgsForTool(toolName string, raw json.RawMessage) (json.Ra
 		if inferred := inferStandalonePathPayload(payload); inferred != "" {
 			rebuilt, marshalErr := json.Marshal(map[string]any{"path": inferred})
 			if marshalErr == nil {
-				return json.RawMessage(rebuilt), nil
+				return rebuilt, nil
 			}
 		}
 		if inferred, ok := inferPathFromPrompt(payload); ok {
 			rebuilt, marshalErr := json.Marshal(map[string]any{"path": inferred})
 			if marshalErr == nil {
-				return json.RawMessage(rebuilt), nil
+				return rebuilt, nil
 			}
 		}
 		// project_tree defaults path to ".", so tolerate free-form wrapper payloads.
@@ -907,7 +1004,7 @@ func stripWrappedJSONField(raw json.RawMessage) (json.RawMessage, bool) {
 	if marshalErr != nil {
 		return nil, false
 	}
-	return json.RawMessage(rebuilt), true
+	return rebuilt, true
 }
 
 func enforceWriteScope(toolName string, args json.RawMessage, prefixes []string) error {
@@ -1086,7 +1183,7 @@ func relativizeAbsoluteToolPaths(toolName string, raw json.RawMessage, workspace
 			if err != nil {
 				return nil, fmt.Errorf("encode %s args: %w", toolName, err)
 			}
-			return json.RawMessage(rebuilt), nil
+			return rebuilt, nil
 		}
 	case "rg_search":
 		var args struct {
@@ -1114,7 +1211,7 @@ func relativizeAbsoluteToolPaths(toolName string, raw json.RawMessage, workspace
 			if err != nil {
 				return nil, fmt.Errorf("encode rg_search args: %w", err)
 			}
-			return json.RawMessage(rebuilt), nil
+			return rebuilt, nil
 		}
 	}
 	return raw, nil
@@ -1167,7 +1264,7 @@ func alignToolArgsToWriteScope(toolName string, raw json.RawMessage, prefixes []
 		if err != nil {
 			return nil, false, fmt.Errorf("encode write_file args: %w", err)
 		}
-		return json.RawMessage(rebuilt), true, nil
+		return rebuilt, true, nil
 	case "apply_patch":
 		var obj map[string]any
 		if err := json.Unmarshal(raw, &obj); err != nil {
@@ -1187,7 +1284,7 @@ func alignToolArgsToWriteScope(toolName string, raw json.RawMessage, prefixes []
 		if err != nil {
 			return nil, false, fmt.Errorf("encode apply_patch args: %w", err)
 		}
-		return json.RawMessage(rebuilt), true, nil
+		return rebuilt, true, nil
 	default:
 		return raw, false, nil
 	}

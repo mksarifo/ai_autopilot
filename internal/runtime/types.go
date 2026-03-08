@@ -20,12 +20,62 @@ const (
 	EventTypeToolConfirm  EventType = "tool_confirm"
 	EventTypeModel        EventType = "model"
 	EventTypeSession      EventType = "session"
+	EventTypeMission      EventType = "mission"
 	EventTypePatchPreview EventType = "patch_preview"
 	EventTypeAgentSwitch  EventType = "agent_switch"
 	EventTypeStatus       EventType = "status"
 	EventTypeError        EventType = "error"
 	EventTypeDone         EventType = "done"
 )
+
+type MissionProgress struct {
+	Total      int
+	Done       int
+	Pending    int
+	InProgress int
+	Verifying  int
+	Repairing  int
+	Blocked    int
+}
+
+type MissionFinding struct {
+	Role     string
+	Severity string
+	Summary  string
+}
+
+type PendingApproval struct {
+	Kind     string
+	ID       string
+	ToolName string
+	Summary  string
+}
+
+type MissionEscalation struct {
+	Kind      string
+	Message   string
+	TaskID    string
+	CreatedAt time.Time
+}
+
+type MissionUpdate struct {
+	Workflow          string
+	FeatureName       string
+	Phase             string
+	AutonomyState     string
+	Kind              string
+	Summary           string
+	Detail            string
+	CurrentTaskIDs    []string
+	CurrentTaskTitles []string
+	ActiveAgent       string
+	ActiveAgents      []string
+	Progress          MissionProgress
+	Findings          []MissionFinding
+	PendingApproval   *PendingApproval
+	PendingEscalation *MissionEscalation
+	UpdatedAt         time.Time
+}
 
 // Event is a high-level runtime notification consumed by the TUI.
 type Event struct {
@@ -42,6 +92,7 @@ type Event struct {
 	PatchID       string
 	PatchPreview  any
 	Message       string
+	Mission       *MissionUpdate
 	SessionAction string
 	Err           error
 }

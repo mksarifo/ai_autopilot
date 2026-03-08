@@ -169,7 +169,7 @@ func (c *Controller) executeAutonomousTasksLoop(ctx context.Context, out chan<- 
 		return err
 	}
 	if recovered > 0 {
-		c.emitStatus(out, PhaseExecuting, featureName, fmt.Sprintf("Recovered %d interrupted autonomous task(s); resuming execution.", recovered))
+		c.emitStatus(out, wsRel, PhaseExecuting, featureName, fmt.Sprintf("Recovered %d interrupted autonomous task(s); resuming execution.", recovered))
 	}
 
 	graphPath := taskGraphPath(workspaceRoot, featureName)
@@ -183,7 +183,7 @@ func (c *Controller) executeAutonomousTasksLoop(ctx context.Context, out chan<- 
 			return err
 		}
 	}
-	c.emitStatus(out, PhaseExecuting, featureName, "Autonomous execution started.")
+	c.emitStatus(out, wsRel, PhaseExecuting, featureName, "Autonomous execution started.")
 
 	for {
 		select {
@@ -197,10 +197,23 @@ func (c *Controller) executeAutonomousTasksLoop(ctx context.Context, out chan<- 
 			return err
 		}
 		if allTaskNodesDone(graph.Tasks) {
+			verified, err := c.runAutonomousFinalVerification(ctx, out, workspaceRoot, wsRel, featureName, graph.Tasks)
+			if err != nil {
+				return err
+			}
+			if !verified {
+				continue
+			}
 			if err := c.updateAutonomousState(workspaceRoot, wsRel, featureName, PhaseCompleted, AutonomyStateCompleted, "", nil); err != nil {
 				return err
 			}
-			c.emitStatus(out, PhaseCompleted, featureName, "Autonomous mission completed.")
+			if err := c.updateCurrentTask(workspaceRoot, wsRel, featureName, ""); err != nil {
+				return err
+			}
+			if err := c.updateFindings(workspaceRoot, wsRel, featureName, nil); err != nil {
+				return err
+			}
+			c.emitStatus(out, wsRel, PhaseCompleted, featureName, "Autonomous mission completed.")
 			return nil
 		}
 
@@ -227,23 +240,22 @@ func (c *Controller) executeAutonomousTasksLoop(ctx context.Context, out chan<- 
 		if err := c.updateCurrentTask(workspaceRoot, wsRel, featureName, joinTaskNodeNumbers(batch)); err != nil {
 			return err
 		}
-		c.emitStatus(out, PhaseExecuting, featureName, fmt.Sprintf("Running batch: %s", joinTaskNodeNumbers(batch)))
+		c.emitStatus(out, wsRel, PhaseExecuting, featureName, fmt.Sprintf("Running batch: %s", joinTaskNodeNumbers(batch)))
 
 		results := c.runAutonomousTaskAttempts(ctx, out, workspaceRoot, wsRel, featureName, batch)
-		if err := c.updateAutonomousState(workspaceRoot, wsRel, featureName, PhaseExecuting, AutonomyStateVerifying, "", nil); err != nil {
-			return err
-		}
 
 		graph, err = readTaskGraph(graphPath)
 		if err != nil {
 			return err
 		}
+		needsRepair := false
 		for _, res := range results {
 			node := findTaskNode(&graph, res.Task.ID)
 			if node == nil {
 				continue
 			}
 			if res.Err != nil {
+				needsRepair = true
 				node.Retries++
 				node.Status = TaskNodeRepairing
 				node.LastError = res.Err.Error()
@@ -259,7 +271,9 @@ func (c *Controller) executeAutonomousTasksLoop(ctx context.Context, out chan<- 
 					if err := writeTaskGraphAtomic(graphPath, graph); err != nil {
 						return err
 					}
-					return c.raiseAutonomousEscalation(workspaceRoot, wsRel, featureName, node.ID, fmt.Sprintf("task %s exhausted retry budget: %s", node.Number, node.LastError))
+					msg := fmt.Sprintf("task %s exhausted retry budget: %s", node.Number, node.LastError)
+					c.emitStatus(out, wsRel, PhaseStopped, featureName, "Autonomous escalation: "+msg)
+					return c.raiseAutonomousEscalation(workspaceRoot, wsRel, featureName, node.ID, msg)
 				}
 				if err := setTaskStatus(tasksPath(workspaceRoot, featureName), node.Number, taskNotStarted); err != nil {
 					return err
@@ -272,80 +286,117 @@ func (c *Controller) executeAutonomousTasksLoop(ctx context.Context, out chan<- 
 				Status:    "implemented",
 				CreatedAt: time.Now().UTC(),
 			})
-			node.Status = TaskNodeVerifying
+			node.Status = TaskNodeDone
+			node.ReopenReason = ""
+			node.LastError = ""
+			if err := setTaskStatus(tasksPath(workspaceRoot, featureName), node.Number, taskDone); err != nil {
+				return err
+			}
 		}
 		if err := writeTaskGraphAtomic(graphPath, graph); err != nil {
 			return err
 		}
 
-		for _, res := range results {
-			if res.Err != nil {
-				continue
-			}
-			reopenReason, findings, evidence, verifyErr := c.verifyAutonomousTask(ctx, out, wsRel, featureName, res.Task, res.EditorSummary)
-			graph, err = readTaskGraph(graphPath)
-			if err != nil {
-				return err
-			}
-			node := findTaskNode(&graph, res.Task.ID)
-			if node == nil {
-				continue
-			}
-			node.Evidence = append(node.Evidence, evidence...)
-			node.LastError = ""
-			if verifyErr != nil {
-				node.Retries++
-				node.Status = TaskNodeRepairing
-				node.ReopenReason = verifyErr.Error()
-				node.LastError = verifyErr.Error()
-				if err := setTaskStatus(tasksPath(workspaceRoot, featureName), node.Number, taskNotStarted); err != nil {
-					return err
-				}
-				if node.Retries >= c.maxTaskAttemptsPerTask {
-					node.Status = TaskNodeBlocked
-					if err := writeTaskGraphAtomic(graphPath, graph); err != nil {
-						return err
-					}
-					return c.raiseAutonomousEscalation(workspaceRoot, wsRel, featureName, node.ID, fmt.Sprintf("task %s failed verification too many times: %s", node.Number, verifyErr))
-				}
-			} else if reopenReason != "" {
-				node.Retries++
-				node.Status = TaskNodeRepairing
-				node.ReopenReason = reopenReason
-				node.LastError = reopenReason
-				if err := setTaskStatus(tasksPath(workspaceRoot, featureName), node.Number, taskNotStarted); err != nil {
-					return err
-				}
-				if node.Retries >= c.maxTaskAttemptsPerTask {
-					node.Status = TaskNodeBlocked
-					if err := writeTaskGraphAtomic(graphPath, graph); err != nil {
-						return err
-					}
-					return c.raiseAutonomousEscalation(workspaceRoot, wsRel, featureName, node.ID, fmt.Sprintf("task %s kept reopening: %s", node.Number, reopenReason))
-				}
-			} else {
-				node.Status = TaskNodeDone
-				node.ReopenReason = ""
-				if err := setTaskStatus(tasksPath(workspaceRoot, featureName), node.Number, taskDone); err != nil {
-					return err
-				}
-			}
-			if err := writeTaskGraphAtomic(graphPath, graph); err != nil {
-				return err
-			}
-			if err := c.updateFindings(workspaceRoot, wsRel, featureName, findings); err != nil {
-				return err
-			}
-		}
-
 		if err := c.updateCurrentTask(workspaceRoot, wsRel, featureName, ""); err != nil {
 			return err
 		}
-		if err := c.updateAutonomousState(workspaceRoot, wsRel, featureName, PhaseExecuting, AutonomyStateRunning, "", nil); err != nil {
+		nextState := AutonomyStateRunning
+		if needsRepair {
+			nextState = AutonomyStateRepairing
+		}
+		if err := c.updateAutonomousState(workspaceRoot, wsRel, featureName, PhaseExecuting, nextState, "", nil); err != nil {
 			return err
 		}
-		c.emitStatus(out, PhaseExecuting, featureName, "Batch complete. "+buildTaskGraphStatusSummary(graph))
+		if !needsRepair {
+			if err := c.updateFindings(workspaceRoot, wsRel, featureName, nil); err != nil {
+				return err
+			}
+		}
+		c.emitStatus(out, wsRel, PhaseExecuting, featureName, "Batch complete. "+buildTaskGraphStatusSummary(graph))
 	}
+}
+
+func (c *Controller) runAutonomousFinalVerification(ctx context.Context, out chan<- runtime.Event, workspaceRoot, wsRel, featureName string, tasks []TaskNode) (bool, error) {
+	if len(tasks) == 0 {
+		return false, nil
+	}
+	if err := c.updateAutonomousState(workspaceRoot, wsRel, featureName, PhaseExecuting, AutonomyStateVerifying, "", nil); err != nil {
+		return false, err
+	}
+	c.emitStatus(out, wsRel, PhaseExecuting, featureName, "All implementation tasks complete. Running final verification.")
+
+	graphPath := taskGraphPath(workspaceRoot, featureName)
+	sorted := append([]TaskNode(nil), tasks...)
+	sort.Slice(sorted, func(i, j int) bool { return compareTaskNumber(sorted[i].Number, sorted[j].Number) < 0 })
+
+	allFindings := make([]ReviewFinding, 0)
+	for _, task := range sorted {
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		default:
+		}
+
+		graph, err := readTaskGraph(graphPath)
+		if err != nil {
+			return false, err
+		}
+		node := findTaskNode(&graph, task.ID)
+		if node == nil || node.Status != TaskNodeDone {
+			return false, nil
+		}
+		node.Status = TaskNodeVerifying
+		if err := writeTaskGraphAtomic(graphPath, graph); err != nil {
+			return false, err
+		}
+		if err := c.updateCurrentTask(workspaceRoot, wsRel, featureName, task.Number); err != nil {
+			return false, err
+		}
+
+		editorSummary := latestTaskEvidenceSummary(*node, task.AssignedRole, "implemented")
+		reopenReason, findings, evidence, verifyErr := c.verifyAutonomousTask(ctx, out, workspaceRoot, wsRel, featureName, *node, editorSummary)
+		allFindings = append(allFindings, findings...)
+
+		graph, err = readTaskGraph(graphPath)
+		if err != nil {
+			return false, err
+		}
+		node = findTaskNode(&graph, task.ID)
+		if node == nil {
+			return false, nil
+		}
+		node.Evidence = append(node.Evidence, evidence...)
+		node.LastError = ""
+		if verifyErr != nil {
+			if err := c.applyAutonomousVerificationFailure(workspaceRoot, wsRel, featureName, graphPath, graph, node, verifyErr.Error(), fmt.Sprintf("task %s failed verification too many times: %s", node.Number, verifyErr), out); err != nil {
+				return false, err
+			}
+			if err := c.updateFindings(workspaceRoot, wsRel, featureName, findings); err != nil {
+				return false, err
+			}
+			return false, nil
+		}
+		if reopenReason != "" {
+			if err := c.applyAutonomousVerificationFailure(workspaceRoot, wsRel, featureName, graphPath, graph, node, reopenReason, fmt.Sprintf("task %s kept reopening: %s", node.Number, reopenReason), out); err != nil {
+				return false, err
+			}
+			if err := c.updateFindings(workspaceRoot, wsRel, featureName, findings); err != nil {
+				return false, err
+			}
+			return false, nil
+		}
+		node.Status = TaskNodeDone
+		node.ReopenReason = ""
+		node.LastError = ""
+		if err := writeTaskGraphAtomic(graphPath, graph); err != nil {
+			return false, err
+		}
+	}
+
+	if err := c.updateFindings(workspaceRoot, wsRel, featureName, allFindings); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (c *Controller) runAutonomousTaskAttempts(ctx context.Context, out chan<- runtime.Event, workspaceRoot, wsRel, featureName string, batch []TaskNode) []autonomousTaskAttemptResult {
@@ -398,6 +449,7 @@ func (c *Controller) runAutonomousTaskAttempt(ctx context.Context, out chan<- ru
 	default:
 		agentID = agents.AgentEditor
 	}
+	c.emitMissionSummary(out, wsRel, featureName, string(PhaseExecuting), "task_execute", fmt.Sprintf("Implementing task %s", task.Number), task.Title, agentID)
 	prompt := buildAutonomousTaskExecutionPrompt(
 		filepath.ToSlash(mustRel(requirementsPath(workspaceRoot, featureName), workspaceRoot)),
 		compactTaskReference(string(reqRaw), 3500, 1200),
@@ -425,47 +477,69 @@ func (c *Controller) runAutonomousTaskAttempt(ctx context.Context, out chan<- ru
 			logging.F("agent", agentID),
 			logging.F("err", err),
 		)
+		c.emitMissionSummary(out, wsRel, featureName, string(PhaseExecuting), "task_error", fmt.Sprintf("Task %s failed", task.Number), err.Error(), agentID)
 		return "", err
 	}
+	c.emitMissionSummary(out, wsRel, featureName, string(PhaseExecuting), "task_done", fmt.Sprintf("Task %s implementation completed", task.Number), strings.TrimSpace(final), agentID)
 	return strings.TrimSpace(final), nil
 }
 
-func (c *Controller) verifyAutonomousTask(ctx context.Context, out chan<- runtime.Event, wsRel, featureName string, task TaskNode, editorSummary string) (string, []ReviewFinding, []TaskEvidence, error) {
+func (c *Controller) verifyAutonomousTask(ctx context.Context, out chan<- runtime.Event, workspaceRoot, wsRel, featureName string, task TaskNode, editorSummary string) (string, []ReviewFinding, []TaskEvidence, error) {
 	findings := make([]ReviewFinding, 0)
 	evidence := make([]TaskEvidence, 0, 3)
+	if len(task.Verification) == 0 {
+		task.Verification = defaultVerificationSteps(workspaceRoot)
+	}
 
-	testerSummary, testerDecision, testerErr := c.runReviewAgent(ctx, out, wsRel, agents.AgentTester, buildTesterVerificationPrompt(featureName, task, editorSummary), true)
+	c.emitMissionSummary(out, wsRel, featureName, string(PhaseExecuting), "tester_verify_start", fmt.Sprintf("Tester verifying task %s", task.Number), task.Title, agents.AgentTester)
+	testerSummary, testerDecision, testerErr := c.runReviewAgent(
+		ctx,
+		out,
+		wsRel,
+		agents.AgentTester,
+		buildTesterVerificationPrompt(featureName, task, editorSummary),
+		true,
+		len(task.Verification) == 0,
+	)
 	if testerSummary != "" {
 		evidence = append(evidence, TaskEvidence{Role: agents.AgentTester, Summary: testerSummary, Status: testerDecision.Decision, CreatedAt: time.Now().UTC()})
 	}
 	if testerErr != nil {
+		c.emitMissionSummary(out, wsRel, featureName, string(PhaseExecuting), "tester_verify_error", fmt.Sprintf("Tester failed task %s", task.Number), testerErr.Error(), agents.AgentTester)
 		return "", findings, evidence, testerErr
 	}
+	c.emitMissionSummary(out, wsRel, featureName, string(PhaseExecuting), "tester_verify_result", fmt.Sprintf("Tester %s task %s", testerDecision.Decision, task.Number), testerSummary, agents.AgentTester)
 	findings = append(findings, testerDecision.Findings...)
 	if testerDecision.Decision != "pass" {
 		return composeReopenReason("tester", testerDecision), findings, evidence, nil
 	}
 
-	reviewerSummary, reviewerDecision, reviewerErr := c.runReviewAgent(ctx, out, wsRel, agents.AgentReviewer, buildReviewerPrompt(agents.AgentReviewer, featureName, task, editorSummary, testerSummary), false)
+	c.emitMissionSummary(out, wsRel, featureName, string(PhaseExecuting), "review_start", fmt.Sprintf("Reviewer inspecting task %s", task.Number), task.Title, agents.AgentReviewer)
+	reviewerSummary, reviewerDecision, reviewerErr := c.runReviewAgent(ctx, out, wsRel, agents.AgentReviewer, buildReviewerPrompt(agents.AgentReviewer, featureName, task, editorSummary, testerSummary), false, false)
 	if reviewerSummary != "" {
 		evidence = append(evidence, TaskEvidence{Role: agents.AgentReviewer, Summary: reviewerSummary, Status: reviewerDecision.Decision, CreatedAt: time.Now().UTC()})
 	}
 	if reviewerErr != nil {
+		c.emitMissionSummary(out, wsRel, featureName, string(PhaseExecuting), "review_error", fmt.Sprintf("Reviewer failed task %s", task.Number), reviewerErr.Error(), agents.AgentReviewer)
 		return "", findings, evidence, reviewerErr
 	}
+	c.emitMissionSummary(out, wsRel, featureName, string(PhaseExecuting), "review_result", fmt.Sprintf("Reviewer %s task %s", reviewerDecision.Decision, task.Number), reviewerSummary, agents.AgentReviewer)
 	findings = append(findings, reviewerDecision.Findings...)
 	if reviewerDecision.Decision != "approve" {
 		return composeReopenReason("reviewer", reviewerDecision), findings, evidence, nil
 	}
 
 	if task.SecurityRelevant {
-		securitySummary, securityDecision, securityErr := c.runReviewAgent(ctx, out, wsRel, agents.AgentSecurityAnalyst, buildReviewerPrompt(agents.AgentSecurityAnalyst, featureName, task, editorSummary, testerSummary), false)
+		c.emitMissionSummary(out, wsRel, featureName, string(PhaseExecuting), "security_review_start", fmt.Sprintf("Security reviewing task %s", task.Number), task.Title, agents.AgentSecurityAnalyst)
+		securitySummary, securityDecision, securityErr := c.runReviewAgent(ctx, out, wsRel, agents.AgentSecurityAnalyst, buildReviewerPrompt(agents.AgentSecurityAnalyst, featureName, task, editorSummary, testerSummary), false, false)
 		if securitySummary != "" {
 			evidence = append(evidence, TaskEvidence{Role: agents.AgentSecurityAnalyst, Summary: securitySummary, Status: securityDecision.Decision, CreatedAt: time.Now().UTC()})
 		}
 		if securityErr != nil {
+			c.emitMissionSummary(out, wsRel, featureName, string(PhaseExecuting), "security_review_error", fmt.Sprintf("Security review failed task %s", task.Number), securityErr.Error(), agents.AgentSecurityAnalyst)
 			return "", findings, evidence, securityErr
 		}
+		c.emitMissionSummary(out, wsRel, featureName, string(PhaseExecuting), "security_review_result", fmt.Sprintf("Security %s task %s", securityDecision.Decision, task.Number), securitySummary, agents.AgentSecurityAnalyst)
 		findings = append(findings, securityDecision.Findings...)
 		if securityDecision.Decision != "approve" {
 			return composeReopenReason("security", securityDecision), findings, evidence, nil
@@ -475,10 +549,60 @@ func (c *Controller) verifyAutonomousTask(ctx context.Context, out chan<- runtim
 	return "", findings, evidence, nil
 }
 
-func (c *Controller) runReviewAgent(ctx context.Context, out chan<- runtime.Event, wsRel, agentID, prompt string, approveSensitive bool) (string, reviewDecision, error) {
+func latestTaskEvidenceSummary(task TaskNode, role, status string) string {
+	for i := len(task.Evidence) - 1; i >= 0; i-- {
+		ev := task.Evidence[i]
+		if strings.TrimSpace(role) != "" && ev.Role != role {
+			continue
+		}
+		if strings.TrimSpace(status) != "" && ev.Status != status {
+			continue
+		}
+		if summary := strings.TrimSpace(ev.Summary); summary != "" {
+			return summary
+		}
+	}
+	return strings.TrimSpace(task.Summary)
+}
+
+func (c *Controller) applyAutonomousVerificationFailure(
+	workspaceRoot, wsRel, featureName, graphPath string,
+	graph TaskGraph,
+	node *TaskNode,
+	reason string,
+	escalationMessage string,
+	out chan<- runtime.Event,
+) error {
+	node.Retries++
+	node.Status = TaskNodeRepairing
+	node.ReopenReason = reason
+	node.LastError = reason
+	if err := setTaskStatus(tasksPath(workspaceRoot, featureName), node.Number, taskNotStarted); err != nil {
+		return err
+	}
+	if node.Retries >= c.maxTaskAttemptsPerTask {
+		node.Status = TaskNodeBlocked
+		if err := writeTaskGraphAtomic(graphPath, graph); err != nil {
+			return err
+		}
+		c.emitStatus(out, wsRel, PhaseStopped, featureName, "Autonomous escalation: "+escalationMessage)
+		return c.raiseAutonomousEscalation(workspaceRoot, wsRel, featureName, node.ID, escalationMessage)
+	}
+	if err := writeTaskGraphAtomic(graphPath, graph); err != nil {
+		return err
+	}
+	if err := c.updateAutonomousState(workspaceRoot, wsRel, featureName, PhaseExecuting, AutonomyStateRepairing, reason, nil); err != nil {
+		return err
+	}
+	c.emitStatus(out, wsRel, PhaseExecuting, featureName, fmt.Sprintf("Final verification reopened task %s.", node.Number))
+	return nil
+}
+
+func (c *Controller) runReviewAgent(ctx context.Context, out chan<- runtime.Event, wsRel, agentID, prompt string, approveSensitive bool, disableTools bool) (string, reviewDecision, error) {
 	final, err := c.runAgentWithConfig(ctx, out, wsRel, agentID, prompt, agentRunConfig{
 		autoReflect:               false,
 		disableDelegation:         true,
+		disableTools:              disableTools,
 		autoApprovePatches:        true,
 		autoApproveSensitiveTools: approveSensitive,
 	})

@@ -93,7 +93,7 @@ runtime:
   # Default timeout per model step.
   default_step_timeout: 12s
   # Time allowed for the first streamed token before failing over.
-  first_token_timeout: 4s
+  first_token_timeout: 8s
   # Consecutive provider failures allowed before skipping that provider.
   provider_strike_limit: 1
   # Per-agent parallel worker cap for delegated work.

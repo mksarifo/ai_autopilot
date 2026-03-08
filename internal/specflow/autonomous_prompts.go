@@ -77,10 +77,11 @@ func buildTesterVerificationPrompt(featureName string, task TaskNode, editorSumm
 			}
 			b.WriteString("\n")
 		}
+		b.WriteString("Use run_cmd only for the listed commands. Do not use read_file or project_tree for exploratory inspection.\n")
 	} else {
-		b.WriteString("No explicit command verification steps were derived. Inspect the affected code paths and report any verification gaps.\n")
+		b.WriteString("No explicit command verification steps were derived for the current workspace. Do not use any tools in this case.\n")
+		b.WriteString("Base your decision on the editor summary and report concrete verification gaps if evidence is missing.\n")
 	}
-	b.WriteString("Use run_cmd only when a listed command is necessary and allowlisted.\n")
 	b.WriteString("Return only a final envelope with this exact structure:\n")
 	b.WriteString("Decision: pass|fail\n")
 	b.WriteString("Summary: <short summary>\n")

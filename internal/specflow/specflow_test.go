@@ -25,7 +25,7 @@ type scriptedSpecClient struct {
 
 func (c *scriptedSpecClient) Provider() string { return "fake" }
 
-func (c *scriptedSpecClient) Stream(ctx context.Context, req models.Request) (<-chan models.StreamEvent, error) {
+func (c *scriptedSpecClient) Stream(_ context.Context, req models.Request) (<-chan models.StreamEvent, error) {
 	c.mu.Lock()
 	idx := len(c.reqs)
 	c.reqs = append(c.reqs, req)
@@ -70,6 +70,12 @@ func (c *autonomousSpecClient) Stream(ctx context.Context, req models.Request) (
 
 func (c *autonomousSpecClient) responseFor(content string, hasToolResult bool) string {
 	switch {
+	case strings.Contains(content, "generate a short, accurate, repository-safe feature name slug"):
+		name := strings.TrimSpace(c.featureName)
+		if name == "" {
+			name = "autonomous-workflow"
+		}
+		return mustJSON(nil, map[string]any{"type": "final", "content": name})
 	case strings.Contains(content, "enhance the feature request into an implementation-ready brief"):
 		return mustJSON(nil, map[string]any{
 			"type": "final",
@@ -445,6 +451,93 @@ func TestParseReviewDecision_CaseInsensitiveLabels(t *testing.T) {
 	}
 }
 
+func TestBuildTesterVerificationPrompt_NoStepsDisablesToolUse(t *testing.T) {
+	prompt := buildTesterVerificationPrompt("feature", TaskNode{Number: "1"}, "editor summary")
+	if !strings.Contains(prompt, "Do not use any tools in this case.") {
+		t.Fatalf("expected no-tools guidance in tester prompt, got:\n%s", prompt)
+	}
+}
+
+func TestVerifyAutonomousTask_RefreshesVerificationStepsFromWorkspace(t *testing.T) {
+	tmp := t.TempDir()
+	workspace := "sandbox"
+	workspaceRoot := filepath.Join(tmp, workspace)
+	if err := os.MkdirAll(workspaceRoot, 0o755); err != nil {
+		t.Fatalf("mkdir workspace: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(workspaceRoot, "package.json"), []byte(`{"name":"app"}`), 0o644); err != nil {
+		t.Fatalf("write package.json: %v", err)
+	}
+
+	client := &scriptedSpecClient{responses: []string{
+		mustJSON(t, map[string]any{"type": "final", "content": "Decision: pass\nSummary: verification passed\nFindings:\n- none"}),
+		mustJSON(t, map[string]any{"type": "final", "content": "Decision: approve\nSummary: review passed\nFindings:\n- none"}),
+	}}
+	router := models.NewRouter()
+	router.AddClient(client)
+	reg := tools.NewRegistry()
+	rt := runtime.New(router, reg, map[string]agents.Spec{
+		agents.AgentTester: {
+			ID:           agents.AgentTester,
+			SystemPrompt: "tester",
+			AllowedTools: []string{"run_cmd"},
+			ModelChain:   []agents.ModelTarget{{Provider: "fake", Model: "m1"}},
+			MaxSteps:     4,
+			StepTimeout:  5 * time.Second,
+		},
+		agents.AgentReviewer: {
+			ID:           agents.AgentReviewer,
+			SystemPrompt: "reviewer",
+			AllowedTools: []string{"read_file"},
+			ModelChain:   []agents.ModelTarget{{Provider: "fake", Model: "m1"}},
+			MaxSteps:     4,
+			StepTimeout:  5 * time.Second,
+		},
+	}, tmp, runtime.Options{DefaultAgentID: agents.AgentTester})
+
+	ctl := NewController(rt, tmp, nil)
+	task := TaskNode{
+		ID:           "1",
+		Number:       "1",
+		Title:        "Add workspace manifests and scripts",
+		AssignedRole: agents.AgentEditor,
+		Status:       TaskNodeDone,
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	reopenReason, findings, evidence, err := ctl.verifyAutonomousTask(ctx, nil, workspaceRoot, workspace, "feature", task, "editor summary")
+	if err != nil {
+		t.Fatalf("verifyAutonomousTask: %v", err)
+	}
+	if reopenReason != "" {
+		t.Fatalf("expected verification to pass, got reopen reason %q", reopenReason)
+	}
+	if len(findings) != 0 {
+		t.Fatalf("expected no findings, got %#v", findings)
+	}
+	if len(evidence) != 2 {
+		t.Fatalf("expected tester and reviewer evidence, got %d entries", len(evidence))
+	}
+
+	client.mu.Lock()
+	reqs := append([]models.Request(nil), client.reqs...)
+	client.mu.Unlock()
+	if len(reqs) < 1 {
+		t.Fatalf("expected at least one review request")
+	}
+	testerPrompt := joinMessages(reqs[0].Messages)
+	if !strings.Contains(testerPrompt, "Required verification steps:") {
+		t.Fatalf("expected refreshed verification steps in tester prompt, got:\n%s", testerPrompt)
+	}
+	if !strings.Contains(testerPrompt, "npm test") {
+		t.Fatalf("expected workspace-derived npm verification step, got:\n%s", testerPrompt)
+	}
+	if strings.Contains(testerPrompt, "No explicit command verification steps were derived") {
+		t.Fatalf("expected live workspace verification steps, got:\n%s", testerPrompt)
+	}
+}
+
 func TestValidateDesignDocument(t *testing.T) {
 	overview := strings.Repeat("Goals: fast desktop UX. Non-goals: multi-tenant cloud sync in v1. Assumptions: local storage first. Constraints: secure preload boundary. ", 6)
 	architecture := strings.Repeat("Runtime topology defines renderer/main boundaries, IPC channels, and data flow sequence for create/update/delete operations with explicit module boundaries. ", 6)
@@ -696,6 +789,98 @@ func TestValidateTasksDocument_AllowsTopLevelRequirementRefs(t *testing.T) {
 	}
 }
 
+func TestValidateTasksDocument_AllowsSpacedTopLevelRequirementRefs(t *testing.T) {
+	content := strings.Join([]string{
+		"# Implementation Plan",
+		"",
+		"- [ ] 1. Initialize project scaffolding [parallel:foundation]",
+		"  - Create baseline project structure",
+		"  - _Requirements: 10, 8_",
+		"- [ ] 1.1 Configure TypeScript and Vite [parallel:foundation]",
+		"  - Enable strict mode and path aliases",
+		"  - _Requirements: 10, 8_",
+		"- [ ] 1.2 Configure styling foundation [parallel:foundation]",
+		"  - Wire Tailwind and shared tokens",
+		"  - _Requirements: 8, 10_",
+		"- [ ] 2. Implement Supabase client setup [parallel:data]",
+		"  - Create typed client wrapper",
+		"  - _Requirements: 9, 10_",
+		"- [ ] 2.1 Validate environment variables [parallel:data]",
+		"  - Add startup validation for Supabase credentials",
+		"  - _Requirements: 9, 10_",
+		"- [ ] 2.2 Add auth-aware helpers [parallel:data]",
+		"  - Implement authenticated query helpers",
+		"  - _Requirements: 1, 9_",
+		"- [ ] 3. Build todo CRUD API layer [parallel:api]",
+		"  - Implement create, update, delete, and fetch functions",
+		"  - _Requirements: 2, 3, 4_",
+		"- [ ] 3.1 Add optimistic mutation helpers [parallel:api]",
+		"  - Add rollback handling for failed writes",
+		"  - _Requirements: 3, 5_",
+		"- [ ] 3.2 Add realtime event integration [parallel:api]",
+		"  - Merge Supabase events into the client cache",
+		"  - _Requirements: 6, 10_",
+		"- [ ] 4. Implement UI components [parallel:ui]",
+		"  - Build form, list, item, and filter components",
+		"  - _Requirements: 2, 3, 7, 8_",
+		"- [ ] 4.1 Add responsive layout [parallel:ui]",
+		"  - Support desktop and mobile breakpoints",
+		"  - _Requirements: 8_",
+		"- [ ] 4.2 Add test coverage [parallel:testing]",
+		"  - Cover stores, API, and critical flows",
+		"  - _Requirements: 10_",
+	}, "\n") + "\n"
+	if err := validateTasksDocument(content); err != nil {
+		t.Fatalf("expected spaced top-level requirement refs to validate, got %v", err)
+	}
+}
+
+func TestValidateTasksDocument_AllowsDeploymentConfigurationTasks(t *testing.T) {
+	content := strings.Join([]string{
+		"# Implementation Plan",
+		"",
+		"- [ ] 1. Initialize project scaffolding [parallel:foundation]",
+		"  - Create baseline project structure",
+		"  - _Requirements: 10_",
+		"- [ ] 1.1 Configure TypeScript and Vite [parallel:foundation]",
+		"  - Enable strict mode and path aliases",
+		"  - _Requirements: 10_",
+		"- [ ] 1.2 Configure shadcn-svelte and Tailwind [parallel:foundation]",
+		"  - Set up shared design tokens and components",
+		"  - _Requirements: 8, 10_",
+		"- [ ] 2. Implement Supabase integration [parallel:data]",
+		"  - Create client, auth helpers, and typed accessors",
+		"  - _Requirements: 1, 9_",
+		"- [ ] 2.1 Create schema migrations [parallel:data]",
+		"  - Add todos table and indexes",
+		"  - _Requirements: 2, 9_",
+		"- [ ] 2.2 Configure RLS policies [parallel:data]",
+		"  - Enforce per-user data isolation",
+		"  - _Requirements: 1, 9_",
+		"- [ ] 3. Build todo CRUD flows [parallel:app]",
+		"  - Implement store, form, and list interactions",
+		"  - _Requirements: 2, 3, 4_",
+		"- [ ] 3.1 Add realtime sync handling [parallel:app]",
+		"  - Merge realtime updates into the todo store",
+		"  - _Requirements: 6, 10_",
+		"- [ ] 3.2 Add filtering and sorting controls [parallel:app]",
+		"  - Support all, active, completed, and sort modes",
+		"  - _Requirements: 7, 8_",
+		"- [ ] 4. Configure production deployment pipeline [parallel:ops]",
+		"  - Add build, preview, and environment configuration scripts",
+		"  - _Requirements: 10_",
+		"- [ ] 4.1 Add CI build validation [parallel:ops]",
+		"  - Run tests and production build on pull requests",
+		"  - _Requirements: 10_",
+		"- [ ] 4.2 Add deployment environment docs [parallel:ops]",
+		"  - Document required variables and rollout steps for engineers",
+		"  - _Requirements: 10_",
+	}, "\n") + "\n"
+	if err := validateTasksDocument(content); err != nil {
+		t.Fatalf("expected deployment configuration tasks to validate, got %v", err)
+	}
+}
+
 func TestParseRequirementRefs_AllowsTopLevelAndDottedRefs(t *testing.T) {
 	got := parseRequirementRefs("_Requirements: 1, 2.3, 4_")
 	want := []string{"1", "2.3", "4"}
@@ -815,6 +1000,13 @@ func TestSlugifyFeatureName_CompactsLongPrompt(t *testing.T) {
 	}
 }
 
+func TestFeatureNameCandidateFromModel_StripsLabels(t *testing.T) {
+	got := featureNameCandidateFromModel("Feature name: Todo List Svelte Vite")
+	if got != "todo-list-svelte-vite" {
+		t.Fatalf("unexpected feature candidate: %q", got)
+	}
+}
+
 func TestBuildFallbackClarificationQuestions_RangeAndContext(t *testing.T) {
 	questions := buildFallbackClarificationQuestions("create a todo app using electron and supabase", "")
 	if len(questions) < minClarificationQuestions || len(questions) > maxClarificationQuestions {
@@ -908,6 +1100,10 @@ func TestStart_ClarificationNormalFinal_NoWriteIntentFailure(t *testing.T) {
 
 	featureName := "do-electron"
 	client := &scriptedSpecClient{responses: []string{
+		mustJSON(t, map[string]any{
+			"type":    "final",
+			"content": featureName,
+		}),
 		mustJSON(t, map[string]any{
 			"type": "final",
 			"content": strings.Join([]string{
@@ -1272,6 +1468,33 @@ func TestStart_AutonomousMode_CompletesAndWritesTaskGraph(t *testing.T) {
 			t.Fatalf("expected evidence for task %s", task.Number)
 		}
 	}
+
+	client.mu.Lock()
+	reqs := append([]models.Request(nil), client.reqs...)
+	client.mu.Unlock()
+	lastImplement := -1
+	firstTester := -1
+	firstReviewer := -1
+	for idx, req := range reqs {
+		content := strings.ToLower(joinMessages(req.Messages))
+		switch {
+		case strings.Contains(content, "implement exactly one task from the approved implementation plan"):
+			lastImplement = idx
+		case firstTester < 0 && strings.Contains(content, "verify the implementation for one task"):
+			firstTester = idx
+		case firstReviewer < 0 && strings.Contains(content, "review the implementation for one task"):
+			firstReviewer = idx
+		}
+	}
+	if lastImplement < 0 || firstTester < 0 || firstReviewer < 0 {
+		t.Fatalf("expected implementation and final review prompts, got lastImplement=%d firstTester=%d firstReviewer=%d", lastImplement, firstTester, firstReviewer)
+	}
+	if firstTester <= lastImplement {
+		t.Fatalf("expected tester to run after all implementation prompts, got lastImplement=%d firstTester=%d", lastImplement, firstTester)
+	}
+	if firstReviewer <= lastImplement {
+		t.Fatalf("expected reviewer to run after all implementation prompts, got lastImplement=%d firstReviewer=%d", lastImplement, firstReviewer)
+	}
 }
 
 func TestResume_StoppedWorkflowRegeneratesMissingDesignBeforeExecution(t *testing.T) {
@@ -1592,6 +1815,111 @@ func TestResume_AutonomousTransientEscalationClearsAndContinues(t *testing.T) {
 	}
 }
 
+func TestDeriveTaskWriteScope_FallsBackToRootForAmbiguousProse(t *testing.T) {
+	tmp := t.TempDir()
+	item := taskItem{Title: "Install and configure UI stack (shadcn-svelte + Tailwind)"}
+	details := []string{
+		"Install tailwindcss/postcss/autoprefixer and configure tailwind content paths",
+		"Add npm scripts: dev/build/preview/test/lint/format",
+		"Generate/implement Button, Input, Checkbox, Dialog/Sheet, Toast components",
+		"Add server/client helpers for session retrieval and auth state",
+		"Add .env.example and runtime env loading for Supabase URL/Anon key",
+	}
+
+	got := deriveTaskWriteScope(tmp, item, details)
+	if len(got) != 1 || got[0] != "." {
+		t.Fatalf("expected ambiguous prose to fall back to root scope, got %v", got)
+	}
+}
+
+func TestDeriveTaskWriteScope_UsesExplicitFilePaths(t *testing.T) {
+	tmp := t.TempDir()
+	item := taskItem{Title: "Implement typed data access layer"}
+	details := []string{
+		"Create apps/api/src/repository/todoRepository.js with list/create/toggle helpers",
+		"Add .github/workflows/ci.yml to run lint/test/build",
+	}
+
+	got := deriveTaskWriteScope(tmp, item, details)
+	if len(got) != 2 {
+		t.Fatalf("expected two explicit scopes, got %v", got)
+	}
+	if got[0] != ".github/workflows" || got[1] != "apps/api/src" {
+		t.Fatalf("unexpected explicit scopes: %v", got)
+	}
+}
+
+func TestDeriveTaskWriteScope_UsesExistingDirectoryHintsOnlyWhenConcrete(t *testing.T) {
+	tmp := t.TempDir()
+	existing := filepath.Join(tmp, "src", "lib", "components", "ui", "button")
+	if err := os.MkdirAll(existing, 0o755); err != nil {
+		t.Fatalf("mkdir existing scope: %v", err)
+	}
+	item := taskItem{Title: "Refine button component exports"}
+	details := []string{
+		"Update src/lib/components/ui/button to align variants and styles",
+		"Do not treat read/user or client/server prose as filesystem scope",
+	}
+
+	got := deriveTaskWriteScope(tmp, item, details)
+	if len(got) != 1 || got[0] != "src" {
+		t.Fatalf("expected existing concrete directory scope, got %v", got)
+	}
+}
+
+func TestDeriveTaskWriteScope_CollapsesSiblingCodePathsToSourceRoot(t *testing.T) {
+	tmp := t.TempDir()
+	item := taskItem{Title: "Define database schema types and domain models"}
+	details := []string{
+		"Implementation detail: Create src/types/db.ts (or generated types) for tables: goals, goal_items, etc. per design",
+		"Implementation detail: Create src/lib/supabaseClient.ts exporting singleton createClient with typed Database if in design",
+	}
+
+	got := deriveTaskWriteScope(tmp, item, details)
+	if len(got) != 1 || got[0] != "src" {
+		t.Fatalf("expected sibling code paths to collapse to src root, got %v", got)
+	}
+}
+
+func TestReadTaskGraph_SanitizesLegacyBogusWriteScopes(t *testing.T) {
+	tmp := t.TempDir()
+	workspaceRoot := filepath.Join(tmp, "sandbox")
+	featureName := "sanitize-legacy-scope"
+	if err := os.MkdirAll(featureDir(workspaceRoot, featureName), 0o755); err != nil {
+		t.Fatalf("mkdir feature dir: %v", err)
+	}
+
+	graph := TaskGraph{
+		Version:     taskGraphVersion,
+		FeatureName: featureName,
+		Tasks: []TaskNode{
+			{
+				ID:         "1",
+				Number:     "1",
+				Title:      "Add environment configuration + validation",
+				Details:    []string{"Add .env.example and runtime env loading for Supabase URL/Anon key"},
+				WriteScope: []string{"URL"},
+				Status:     TaskNodePending,
+			},
+		},
+	}
+	graphPath := taskGraphPath(workspaceRoot, featureName)
+	if err := writeTaskGraphAtomic(graphPath, graph); err != nil {
+		t.Fatalf("write task graph: %v", err)
+	}
+
+	loaded, err := readTaskGraph(graphPath)
+	if err != nil {
+		t.Fatalf("read task graph: %v", err)
+	}
+	if len(loaded.Tasks) != 1 {
+		t.Fatalf("expected one task, got %d", len(loaded.Tasks))
+	}
+	if len(loaded.Tasks[0].WriteScope) != 1 || loaded.Tasks[0].WriteScope[0] != "." {
+		t.Fatalf("expected legacy bogus scope to be repaired to root, got %v", loaded.Tasks[0].WriteScope)
+	}
+}
+
 func TestGenerateTasks_PrefersWriteCapableAgentOverReadOnlyOrchestrator(t *testing.T) {
 	tmp := t.TempDir()
 	workspace := "sandbox"
@@ -1679,6 +2007,23 @@ func TestGenerateTasks_PrefersWriteCapableAgentOverReadOnlyOrchestrator(t *testi
 	}
 }
 
+func TestBuildDocRepairPrompt_TaskSubtaskGuidance(t *testing.T) {
+	prompt := buildDocRepairPrompt(
+		PhaseTasks,
+		"base prompt",
+		".autopilot/specs/feature/tasks.md",
+		".autopilot/specs",
+		fmt.Errorf("tasks document must include at least 6 subtasks for granular breakdown"),
+		2,
+	)
+	if !strings.Contains(prompt, "Include at least 6 real subtask checkbox lines") {
+		t.Fatalf("expected subtask repair guidance, got:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "must literally contain numbered checkbox lines like '- [ ] 1.1 ...'") {
+		t.Fatalf("expected literal subtask checkbox guidance, got:\n%s", prompt)
+	}
+}
+
 func TestTaskGraphNextReadyBatch_SerializesOverlappingScopes(t *testing.T) {
 	graph := TaskGraph{
 		Tasks: []TaskNode{
@@ -1704,6 +2049,10 @@ func TestStart_ClarificationFallbackWhenDelegationBlocked(t *testing.T) {
 	}
 
 	client := &scriptedSpecClient{responses: []string{
+		mustJSON(t, map[string]any{
+			"type":    "final",
+			"content": "todo-electron",
+		}),
 		mustJSON(t, map[string]any{
 			"type": "tool_call",
 			"id":   "call_1",
@@ -1795,6 +2144,10 @@ func TestStart_ClarificationFallbackWhenModelMisclassifiesFinalAsTool(t *testing
 
 	client := &scriptedSpecClient{responses: []string{
 		mustJSON(t, map[string]any{
+			"type":    "final",
+			"content": "todo-electron",
+		}),
+		mustJSON(t, map[string]any{
 			"type": "tool_call",
 			"id":   "call_1",
 			"name": "final",
@@ -1881,6 +2234,10 @@ func TestStart_ClarificationFallbackWhenModelEmitsClarifyToolCall(t *testing.T) 
 	}
 
 	client := &scriptedSpecClient{responses: []string{
+		mustJSON(t, map[string]any{
+			"type":    "final",
+			"content": "todo-electron",
+		}),
 		mustJSON(t, map[string]any{
 			"type": "tool_call",
 			"id":   "clarify_1",
@@ -2004,5 +2361,96 @@ func TestStateEnsureDefaults_ClearsLegacyInteractiveGatesForAutonomousMode(t *te
 			st.AwaitingStartConfirmation,
 			st.AwaitingFeedback,
 		)
+	}
+}
+
+func TestEmitStatusAlsoEmitsMissionUpdate(t *testing.T) {
+	tmp := t.TempDir()
+	workspace := "sandbox"
+	if err := os.MkdirAll(filepath.Join(tmp, workspace), 0o755); err != nil {
+		t.Fatalf("mkdir workspace: %v", err)
+	}
+
+	ctl := NewController(&runtime.Runtime{}, tmp, nil)
+	out := make(chan runtime.Event, 4)
+
+	ctl.emitStatus(out, workspace, PhaseExecuting, "todo-app", "Running batch: 2.1, 2.2")
+	close(out)
+
+	var statusSeen bool
+	var missionSeen *runtime.MissionUpdate
+	for ev := range out {
+		switch ev.Type {
+		case runtime.EventTypeStatus:
+			statusSeen = true
+		case runtime.EventTypeMission:
+			missionSeen = ev.Mission
+		}
+	}
+
+	if !statusSeen {
+		t.Fatalf("expected status event to be emitted")
+	}
+	if missionSeen == nil {
+		t.Fatalf("expected mission update to be emitted")
+	}
+	if missionSeen.FeatureName != "todo-app" {
+		t.Fatalf("unexpected mission feature: %q", missionSeen.FeatureName)
+	}
+	if missionSeen.Phase != string(PhaseExecuting) {
+		t.Fatalf("unexpected mission phase: %q", missionSeen.Phase)
+	}
+	if missionSeen.Summary != "Running batch: 2.1, 2.2" {
+		t.Fatalf("unexpected mission summary: %q", missionSeen.Summary)
+	}
+}
+
+func TestBuildMissionUpdateFromSnapshotIncludesProgressAndEscalation(t *testing.T) {
+	now := time.Now().UTC()
+	snapshot := DashboardSnapshot{
+		State: State{
+			Workspace:      "sandbox",
+			FeatureName:    "todo-app",
+			Phase:          PhaseExecuting,
+			ExecutionMode:  ExecutionModeAutonomous,
+			AutonomyState:  AutonomyStateVerifying,
+			LatestFindings: []ReviewFinding{{Role: "reviewer", Severity: "medium", Summary: "Add coverage for retry path"}},
+			PendingEscalation: &Escalation{
+				Kind:      "connectivity",
+				Message:   "provider timeout",
+				TaskID:    "2.1",
+				CreatedAt: now,
+			},
+			UpdatedAt: now,
+		},
+		CurrentTaskIDs:    []string{"2.1"},
+		CurrentTaskTitles: []string{"Implement sqlite persistence"},
+		Progress: DashboardProgress{
+			Total:      5,
+			Done:       2,
+			InProgress: 1,
+			Verifying:  1,
+			Pending:    1,
+		},
+	}
+
+	update := buildMissionUpdateFromSnapshot(snapshot, "tester_verify_result", "Tester passed task 2.1", "go test ./...", "tester")
+	if update.FeatureName != "todo-app" {
+		t.Fatalf("unexpected feature name: %q", update.FeatureName)
+	}
+	if update.AutonomyState != string(AutonomyStateVerifying) {
+		t.Fatalf("unexpected autonomy state: %q", update.AutonomyState)
+	}
+	if update.Progress.Total != 5 || update.Progress.Done != 2 || update.Progress.Verifying != 1 {
+		t.Fatalf("unexpected mission progress: %#v", update.Progress)
+	}
+	if len(update.Findings) != 1 || update.Findings[0].Summary != "Add coverage for retry path" {
+		t.Fatalf("unexpected findings payload: %#v", update.Findings)
+	}
+	if update.PendingEscalation == nil || update.PendingEscalation.TaskID != "2.1" {
+		t.Fatalf("expected pending escalation in mission update, got %#v", update.PendingEscalation)
+	}
+	if len(update.CurrentTaskTitles) != 1 || update.CurrentTaskTitles[0] != "Implement sqlite persistence" {
+		t.Fatalf("unexpected current task titles: %#v", update.CurrentTaskTitles)
 	}
 }

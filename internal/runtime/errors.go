@@ -10,7 +10,6 @@ import (
 type ErrorCode string
 
 const (
-	ErrorCodeUnknown           ErrorCode = "unknown"
 	ErrorCodeInvalidInput      ErrorCode = "invalid_input"
 	ErrorCodeUnknownAgent      ErrorCode = "unknown_agent"
 	ErrorCodeInvalidWorkspace  ErrorCode = "invalid_workspace"
@@ -32,16 +31,16 @@ const (
 	ErrorCodeInternalInvariant ErrorCode = "internal_invariant"
 )
 
-// RuntimeError is the typed error used by runtime to keep failure handling
+// Error is the typed error used by runtime to keep failure handling
 // consistent while preserving wrapped causes.
-type RuntimeError struct {
+type Error struct {
 	Code    ErrorCode
 	Message string
 	Op      string
 	Err     error
 }
 
-func (e *RuntimeError) Error() string {
+func (e *Error) Error() string {
 	if e == nil {
 		return ""
 	}
@@ -58,7 +57,7 @@ func (e *RuntimeError) Error() string {
 	return base
 }
 
-func (e *RuntimeError) Unwrap() error {
+func (e *Error) Unwrap() error {
 	if e == nil {
 		return nil
 	}
@@ -66,7 +65,7 @@ func (e *RuntimeError) Unwrap() error {
 }
 
 func errorf(code ErrorCode, op, format string, args ...any) error {
-	return &RuntimeError{
+	return &Error{
 		Code:    code,
 		Op:      op,
 		Message: fmt.Sprintf(format, args...),
@@ -74,7 +73,7 @@ func errorf(code ErrorCode, op, format string, args ...any) error {
 }
 
 func wrapf(code ErrorCode, op string, err error, format string, args ...any) error {
-	return &RuntimeError{
+	return &Error{
 		Code:    code,
 		Op:      op,
 		Message: fmt.Sprintf(format, args...),
@@ -84,9 +83,9 @@ func wrapf(code ErrorCode, op string, err error, format string, args ...any) err
 
 func wrap(code ErrorCode, op string, err error) error {
 	if err == nil {
-		return &RuntimeError{Code: code, Op: op}
+		return &Error{Code: code, Op: op}
 	}
-	return &RuntimeError{
+	return &Error{
 		Code:    code,
 		Op:      op,
 		Message: err.Error(),
@@ -99,7 +98,7 @@ func ErrorCodeOf(err error) (ErrorCode, bool) {
 	if err == nil {
 		return "", false
 	}
-	var rtErr *RuntimeError
+	var rtErr *Error
 	if errors.As(err, &rtErr) && rtErr != nil {
 		return rtErr.Code, true
 	}

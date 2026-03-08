@@ -24,7 +24,7 @@ type scriptedClient struct {
 
 func (c *scriptedClient) Provider() string { return "fake" }
 
-func (c *scriptedClient) Stream(ctx context.Context, req models.Request) (<-chan models.StreamEvent, error) {
+func (c *scriptedClient) Stream(_ context.Context, req models.Request) (<-chan models.StreamEvent, error) {
 	c.mu.Lock()
 	idx := len(c.reqs)
 	c.reqs = append(c.reqs, req)
@@ -60,7 +60,7 @@ type scriptedProviderClient struct {
 
 func (c *scriptedProviderClient) Provider() string { return c.provider }
 
-func (c *scriptedProviderClient) Stream(ctx context.Context, req models.Request) (<-chan models.StreamEvent, error) {
+func (c *scriptedProviderClient) Stream(_ context.Context, req models.Request) (<-chan models.StreamEvent, error) {
 	c.mu.Lock()
 	idx := len(c.reqs)
 	c.reqs = append(c.reqs, req)
@@ -121,8 +121,32 @@ type dummyTool struct{}
 
 func (d dummyTool) Name() string { return "dummy_tool" }
 
-func (d dummyTool) Call(ctx context.Context, repoRoot string, args json.RawMessage) (any, error) {
+func (d dummyTool) Call(_ context.Context, _ string, _ json.RawMessage) (any, error) {
 	return map[string]any{"ok": true}, nil
+}
+
+type flakyApplyPatchTool struct {
+	targetRel string
+	content   string
+}
+
+func (t flakyApplyPatchTool) Name() string { return "apply_patch" }
+
+func (t flakyApplyPatchTool) Call(_ context.Context, repoRoot string, raw json.RawMessage) (any, error) {
+	var args tools.ApplyPatchArgs
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return nil, err
+	}
+	if !args.Apply || args.DryRun {
+		return map[string]any{"validated": true}, nil
+	}
+	if strings.TrimSpace(args.Diff) == "@@" {
+		return nil, errors.New("parse diff: hunk without file header")
+	}
+	if err := os.WriteFile(filepath.Join(repoRoot, t.targetRel), []byte(t.content), 0o644); err != nil {
+		return nil, err
+	}
+	return map[string]any{"applied": true}, nil
 }
 
 func TestParseEnvelopeStrict(t *testing.T) {
@@ -406,6 +430,28 @@ func TestCanonicalizeWriteFileArgs_AcceptsSynonyms(t *testing.T) {
 	}
 }
 
+func TestCanonicalizeRunCmdArgs_AcceptsStringAliases(t *testing.T) {
+	raw := json.RawMessage(`{"cmd":"npm test","cwd":"apps/web","timeout":"12"}`)
+	got, err := canonicalizeToolArgs("run_cmd", raw, "", "")
+	if err != nil {
+		t.Fatalf("canonicalizeToolArgs: %v", err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(got, &obj); err != nil {
+		t.Fatalf("unmarshal canonical args: %v", err)
+	}
+	command, ok := obj["command"].([]any)
+	if !ok || len(command) != 2 || command[0] != "npm" || command[1] != "test" {
+		t.Fatalf("unexpected command: %#v", obj["command"])
+	}
+	if obj["dir"] != "apps/web" {
+		t.Fatalf("unexpected dir: %#v", obj["dir"])
+	}
+	if obj["timeout_seconds"] != float64(12) {
+		t.Fatalf("unexpected timeout_seconds: %#v", obj["timeout_seconds"])
+	}
+}
+
 func TestCanonicalizeWriteFileArgs_IgnoresNameAlias(t *testing.T) {
 	raw := json.RawMessage(`{"name":"todo-list-app","content":"hello"}`)
 	got, err := canonicalizeToolArgs("write_file", raw, "", "")
@@ -667,6 +713,135 @@ func TestExecuteApplyPatchWithConfirmation_UsesLastWriteAttemptFallback(t *testi
 	}
 }
 
+func TestExecuteApplyPatchWithConfirmation_RecoversMalformedDiffFromArgs(t *testing.T) {
+	repoRoot := t.TempDir()
+	targetPath := filepath.Join(repoRoot, "hello.go")
+	if err := os.WriteFile(targetPath, []byte("package main\n"), 0o644); err != nil {
+		t.Fatalf("seed file: %v", err)
+	}
+
+	rt := New(models.NewRouter(), tools.NewRegistry(), map[string]agents.Spec{
+		agents.AgentEditor: {
+			ID:           agents.AgentEditor,
+			SystemPrompt: "edit",
+			AllowedTools: []string{"apply_patch"},
+			MaxSteps:     2,
+			StepTimeout:  5 * time.Second,
+		},
+	}, repoRoot, Options{
+		DefaultAgentID:      agents.AgentEditor,
+		PatchConfirmTimeout: 2 * time.Second,
+	})
+
+	tool := tools.NewApplyPatchTool(0)
+	args := json.RawMessage(`{"diff":"@@\n","path":"hello.go","content":"package main\n\nfunc main() {}\n","apply":true}`)
+	call := &ToolCallEnvelope{
+		ID:   "patch_2",
+		Name: "apply_patch",
+		Args: &args,
+	}
+	decisions := make(chan PatchDecision, 1)
+	decisions <- PatchDecision{ID: "patch_2", Approve: true}
+
+	p := loopParams{
+		AgentID:        agents.AgentEditor,
+		WorkspaceRoot:  repoRoot,
+		PatchDecisions: decisions,
+		State:          &sessionState{},
+	}
+	events := make(chan Event, 8)
+	defer close(events)
+
+	result, writeSucceeded, err := rt.executeApplyPatchWithConfirmation(context.Background(), p, tool, call, events)
+	if err != nil {
+		t.Fatalf("executeApplyPatchWithConfirmation: %v", err)
+	}
+	if !writeSucceeded {
+		t.Fatalf("expected writeSucceeded=true")
+	}
+	resMap, ok := result.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected result type %T", result)
+	}
+	if approved, ok := resMap["approved"].(bool); !ok || !approved {
+		t.Fatalf("expected approved=true result, got %#v", resMap["approved"])
+	}
+
+	got, err := os.ReadFile(targetPath)
+	if err != nil {
+		t.Fatalf("read target: %v", err)
+	}
+	if !strings.Contains(string(got), "func main() {}") {
+		t.Fatalf("expected recovered patch content, got:\n%s", string(got))
+	}
+}
+
+func TestExecuteApplyPatchWithConfirmation_RecoversMalformedDiffOnApply(t *testing.T) {
+	repoRoot := t.TempDir()
+	targetPath := filepath.Join(repoRoot, "hello.go")
+	if err := os.WriteFile(targetPath, []byte("package main\n"), 0o644); err != nil {
+		t.Fatalf("seed file: %v", err)
+	}
+
+	rt := New(models.NewRouter(), tools.NewRegistry(), map[string]agents.Spec{
+		agents.AgentEditor: {
+			ID:           agents.AgentEditor,
+			SystemPrompt: "edit",
+			AllowedTools: []string{"apply_patch"},
+			MaxSteps:     2,
+			StepTimeout:  5 * time.Second,
+		},
+	}, repoRoot, Options{
+		DefaultAgentID:      agents.AgentEditor,
+		PatchConfirmTimeout: 2 * time.Second,
+	})
+
+	tool := flakyApplyPatchTool{
+		targetRel: "hello.go",
+		content:   "package main\n\nfunc main() {}\n",
+	}
+	args := json.RawMessage(`{"diff":"@@\n","path":"hello.go","content":"package main\n\nfunc main() {}\n","apply":true}`)
+	call := &ToolCallEnvelope{
+		ID:   "patch_apply_recover",
+		Name: "apply_patch",
+		Args: &args,
+	}
+	decisions := make(chan PatchDecision, 1)
+	decisions <- PatchDecision{ID: "patch_apply_recover", Approve: true}
+
+	p := loopParams{
+		AgentID:        agents.AgentEditor,
+		WorkspaceRoot:  repoRoot,
+		PatchDecisions: decisions,
+		State:          &sessionState{},
+	}
+	events := make(chan Event, 8)
+	defer close(events)
+
+	result, writeSucceeded, err := rt.executeApplyPatchWithConfirmation(context.Background(), p, tool, call, events)
+	if err != nil {
+		t.Fatalf("executeApplyPatchWithConfirmation: %v", err)
+	}
+	if !writeSucceeded {
+		t.Fatalf("expected writeSucceeded=true")
+	}
+	resMap, ok := result.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected result type %T", result)
+	}
+	if approved, ok := resMap["approved"].(bool); !ok || !approved {
+		t.Fatalf("expected approved=true result, got %#v", resMap["approved"])
+	}
+
+	got, err := os.ReadFile(targetPath)
+	if err != nil {
+		t.Fatalf("read target: %v", err)
+	}
+	if !strings.Contains(string(got), "func main() {}") {
+		t.Fatalf("expected recovered patch content after apply failure, got:\n%s", string(got))
+	}
+}
+
 func TestExecuteRegisteredTool_RunCmdConfirmationRejected(t *testing.T) {
 	repoRoot := t.TempDir()
 	reg := tools.NewRegistry()
@@ -711,6 +886,58 @@ func TestExecuteRegisteredTool_RunCmdConfirmationRejected(t *testing.T) {
 	}
 	if payload["approved"] != false {
 		t.Fatalf("expected approved=false, got %#v", payload["approved"])
+	}
+}
+
+func TestExecuteWriteFileWithConflictRecovery_RetriesWithCreateDirs(t *testing.T) {
+	repoRoot := t.TempDir()
+	reg := tools.NewRegistry()
+	writeTool := tools.NewWriteFileTool(0)
+	if err := reg.Register(writeTool); err != nil {
+		t.Fatalf("register write_file: %v", err)
+	}
+
+	rt := New(models.NewRouter(), reg, map[string]agents.Spec{
+		agents.AgentEditor: {
+			ID:           agents.AgentEditor,
+			SystemPrompt: "edit",
+			AllowedTools: []string{"write_file"},
+			MaxSteps:     2,
+			StepTimeout:  5 * time.Second,
+		},
+	}, repoRoot, Options{
+		DefaultAgentID: agents.AgentEditor,
+	})
+
+	args := json.RawMessage(`{"path":"nested/dir/file.txt","content":"hello"}`)
+	call := &ToolCallEnvelope{ID: "write_1", Name: "write_file", Args: &args}
+	events := make(chan Event, 8)
+	defer close(events)
+
+	result, writeSucceeded, err := rt.executeWriteFileWithConflictRecovery(context.Background(), loopParams{
+		AgentID:       agents.AgentEditor,
+		WorkspaceRoot: repoRoot,
+		State:         &sessionState{},
+	}, writeTool, call, events)
+	if err != nil {
+		t.Fatalf("executeWriteFileWithConflictRecovery: %v", err)
+	}
+	if !writeSucceeded {
+		t.Fatalf("expected writeSucceeded=true")
+	}
+	resMap, ok := result.(tools.WriteFileResult)
+	if !ok {
+		t.Fatalf("unexpected result type %T", result)
+	}
+	if resMap.Path != "nested/dir/file.txt" {
+		t.Fatalf("unexpected path: %#v", resMap.Path)
+	}
+	got, err := os.ReadFile(filepath.Join(repoRoot, "nested", "dir", "file.txt"))
+	if err != nil {
+		t.Fatalf("read written file: %v", err)
+	}
+	if string(got) != "hello" {
+		t.Fatalf("unexpected file content: %q", string(got))
 	}
 }
 

@@ -28,9 +28,9 @@ type taskItem struct {
 	ParallelGroup string
 }
 
-var taskLinePattern = regexp.MustCompile(`^(\s*)- \[( |~|x)\] (\d+(?:\.\d+)*)(?:\.)?\s+(.+?)\s*$`)
+var taskLinePattern = regexp.MustCompile(`^(\s*)- \[([ ~x])\] (\d+(?:\.\d+)*)\.?\s+(.+?)\s*$`)
 var parallelTagPattern = regexp.MustCompile(`(?i)\[(?:parallel|p):\s*([a-z0-9][a-z0-9_-]*)\]`)
-var requirementsRefLinePattern = regexp.MustCompile(`(?mi)^-?\s*_requirements:\s*\d+(?:\.\d+)*(?:\s*,\s*\d+(?:\.\d+)*)*_?\s*$`)
+var requirementsRefLinePattern = regexp.MustCompile(`(?mi)^-?\s*_?requirements:\s*\d+(?:\.\d+)*(?:\s*,\s*\d+(?:\.\d+)*)*\s*_?\s*$`)
 var bootstrapTaskTitlePattern = regexp.MustCompile(`(?i)\b(setup|set up|scaffold|initialize|initialise|bootstrap|dependency install|install dependencies|project structure|init project|create project)\b`)
 
 func parseTaskItems(content string) ([]taskItem, []string) {
@@ -91,15 +91,6 @@ func parseTaskTitleMetadata(raw string) (title string, parallelGroup string) {
 		clean = raw
 	}
 	return clean, parallelGroup
-}
-
-func firstPendingTask(items []taskItem) (taskItem, bool) {
-	for _, it := range items {
-		if it.Status == taskNotStarted {
-			return it, true
-		}
-	}
-	return taskItem{}, false
 }
 
 func pendingTasksOrdered(items []taskItem) []taskItem {
@@ -276,7 +267,7 @@ func validateTasksDocument(content string) error {
 
 	lower := strings.ToLower(content)
 	for _, banned := range []string{
-		"deployment", "deploy to", "marketing", "manual user testing", "user acceptance testing", "uat", "train users",
+		"marketing", "manual user testing", "user acceptance testing", "uat", "train users",
 	} {
 		if strings.Contains(lower, banned) {
 			return fmt.Errorf("tasks document includes non-coding activity: %s", banned)
@@ -299,17 +290,6 @@ func validateTasksIncludeBootstrap(content string) error {
 		}
 	}
 	return fmt.Errorf("tasks must include at least one top-level setup/scaffolding task because workspace appears uninitialized")
-}
-
-func orderedTaskNumbers(items []taskItem) []string {
-	out := make([]string, 0, len(items))
-	for _, it := range items {
-		out = append(out, it.Number)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		return compareTaskNumber(out[i], out[j]) < 0
-	})
-	return out
 }
 
 func compareTaskNumber(a, b string) int {
