@@ -21,6 +21,7 @@ type scriptedSpecClient struct {
 	mu        sync.Mutex
 	responses []string
 	reqs      []models.Request
+	onStream  func(models.Request)
 }
 
 func (c *scriptedSpecClient) Provider() string { return "fake" }
@@ -33,7 +34,11 @@ func (c *scriptedSpecClient) Stream(_ context.Context, req models.Request) (<-ch
 	if idx < len(c.responses) {
 		resp = c.responses[idx]
 	}
+	hook := c.onStream
 	c.mu.Unlock()
+	if hook != nil {
+		hook(req)
+	}
 
 	ch := make(chan models.StreamEvent, 2)
 	if resp != "" {
@@ -2004,6 +2009,97 @@ func TestGenerateTasks_PrefersWriteCapableAgentOverReadOnlyOrchestrator(t *testi
 	}
 	if !strings.Contains(string(raw), "# Implementation Plan") {
 		t.Fatalf("expected tasks.md to be written, got:\n%s", string(raw))
+	}
+}
+
+func TestGenerateDesign_UpdatesWorkflowPhaseBeforeAgentRun(t *testing.T) {
+	tmp := t.TempDir()
+	workspace := "sandbox"
+	workspaceRoot := filepath.Join(tmp, workspace)
+	if err := os.MkdirAll(workspaceRoot, 0o755); err != nil {
+		t.Fatalf("mkdir workspace: %v", err)
+	}
+
+	feature := "phase-sync"
+	statePath := workflowPath(workspaceRoot, feature)
+	initial := State{
+		Version:       workflowVersion,
+		Active:        true,
+		Workspace:     workspace,
+		FeatureName:   feature,
+		Phase:         PhaseRequirements,
+		ExecutionMode: ExecutionModeInteractive,
+		AutonomyState: AutonomyStateIdle,
+		TaskAttempts:  map[string]int{},
+	}
+	if err := writeStateAtomic(statePath, initial); err != nil {
+		t.Fatalf("write workflow state: %v", err)
+	}
+
+	var seenPhase Phase
+	client := &scriptedSpecClient{
+		responses: []string{
+			mustJSON(t, map[string]any{
+				"type": "tool_call",
+				"id":   "call_1",
+				"name": "write_file",
+				"args": map[string]any{
+					"path":        filepath.ToSlash(filepath.Join(".autopilot", "specs", feature, "design.md")),
+					"content":     buildValidDesignDoc(),
+					"create_dirs": true,
+					"overwrite":   true,
+				},
+			}),
+			mustJSON(t, map[string]any{
+				"type":    "final",
+				"content": "design written",
+			}),
+		},
+		onStream: func(models.Request) {
+			if seenPhase != "" {
+				return
+			}
+			st, err := readState(statePath)
+			if err != nil {
+				t.Fatalf("read workflow state during stream: %v", err)
+			}
+			seenPhase = st.Phase
+		},
+	}
+
+	router := models.NewRouter()
+	router.AddClient(client)
+	reg := tools.NewRegistry()
+	if err := reg.Register(tools.NewWriteFileTool(0)); err != nil {
+		t.Fatalf("register write_file: %v", err)
+	}
+
+	rt := runtime.New(router, reg, map[string]agents.Spec{
+		agents.AgentArchitect: {
+			ID:           agents.AgentArchitect,
+			SystemPrompt: "architect",
+			AllowedTools: []string{"read_file", "write_file", "apply_patch", "project_tree", "rg_search"},
+			ModelChain:   []agents.ModelTarget{{Provider: "fake", Model: "m1"}},
+			MaxSteps:     6,
+			StepTimeout:  5 * time.Second,
+		},
+	}, tmp, runtime.Options{DefaultAgentID: agents.AgentArchitect})
+
+	ctl := NewController(rt, tmp, nil)
+	if err := ctl.UseFeature(workspace, feature); err != nil {
+		t.Fatalf("use feature: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out := make(chan runtime.Event, 32)
+	err := ctl.generateDesign(ctx, out, workspaceRoot, workspace, feature, "")
+	close(out)
+	if err != nil {
+		t.Fatalf("generateDesign: %v", err)
+	}
+	if seenPhase != PhaseDesign {
+		t.Fatalf("expected workflow phase to be %q during agent run, got %q", PhaseDesign, seenPhase)
 	}
 }
 

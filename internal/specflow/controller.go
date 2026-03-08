@@ -644,6 +644,10 @@ func (c *Controller) generateRequirements(ctx context.Context, out chan<- runtim
 	if len(feedback) > 0 {
 		fb = strings.TrimSpace(feedback[0])
 	}
+	if _, err := c.beginDocumentPhase(workspaceRoot, wsRel, featureName, PhaseRequirements); err != nil {
+		return err
+	}
+	c.emitStatus(out, wsRel, PhaseRequirements, featureName, "Generating requirements.")
 	reqAbs := requirementsPath(workspaceRoot, featureName)
 	reqRel, _ := filepath.Rel(workspaceRoot, reqAbs)
 	reqRel = filepath.ToSlash(reqRel)
@@ -717,6 +721,10 @@ func (c *Controller) generateRequirements(ctx context.Context, out chan<- runtim
 }
 
 func (c *Controller) generateDesign(ctx context.Context, out chan<- runtime.Event, workspaceRoot, wsRel, featureName, feedback string) error {
+	if _, err := c.beginDocumentPhase(workspaceRoot, wsRel, featureName, PhaseDesign); err != nil {
+		return err
+	}
+	c.emitStatus(out, wsRel, PhaseDesign, featureName, "Generating design.")
 	reqAbs := requirementsPath(workspaceRoot, featureName)
 	designAbs := designPath(workspaceRoot, featureName)
 	reqRel, _ := filepath.Rel(workspaceRoot, reqAbs)
@@ -770,6 +778,10 @@ func (c *Controller) generateDesign(ctx context.Context, out chan<- runtime.Even
 }
 
 func (c *Controller) generateTasks(ctx context.Context, out chan<- runtime.Event, workspaceRoot, wsRel, featureName, feedback string) error {
+	if _, err := c.beginDocumentPhase(workspaceRoot, wsRel, featureName, PhaseTasks); err != nil {
+		return err
+	}
+	c.emitStatus(out, wsRel, PhaseTasks, featureName, "Generating tasks.")
 	reqAbs := requirementsPath(workspaceRoot, featureName)
 	designAbs := designPath(workspaceRoot, featureName)
 	tasksAbs := tasksPath(workspaceRoot, featureName)
@@ -1370,6 +1382,27 @@ func setDocumentReadyState(st *State) {
 	st.AwaitingFeedback = false
 	st.AwaitingStartConfirmation = false
 	st.AwaitingApproval = st.ExecutionMode != ExecutionModeAutonomous
+}
+
+func (c *Controller) beginDocumentPhase(workspaceRoot, wsRel, featureName string, phase Phase) (State, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	st, path, err := c.loadFeatureStateByNameLocked(workspaceRoot, wsRel, featureName)
+	if err != nil {
+		return State{}, err
+	}
+	st.Phase = phase
+	st.Active = true
+	st.LastError = ""
+	st.AwaitingClarificationQA = false
+	st.AwaitingApproval = false
+	st.AwaitingFeedback = false
+	st.AwaitingStartConfirmation = false
+	if err := writeStateAtomic(path, st); err != nil {
+		return State{}, err
+	}
+	return st, nil
 }
 
 func (c *Controller) pickSpecAgent(preferred ...string) string {

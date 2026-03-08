@@ -923,7 +923,7 @@ func sectionTitle(title string, focused bool) string {
 func dashboardSectionLabel(title string) string {
 	switch title {
 	case "Mission":
-		return "🛰 Mission"
+		return "🎯 Mission"
 	case "Timeline":
 		return "🕘 Timeline"
 	case "Task Graph":
