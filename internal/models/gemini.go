@@ -6,10 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
+
+	"autopilot/internal/safeio"
 )
 
 // GeminiClient is a Client implementation for Google's Gemini Generative Language API.
@@ -159,15 +160,15 @@ func (c *GeminiClient) Stream(ctx context.Context, req Request) (<-chan StreamEv
 		return nil, fmt.Errorf("gemini request: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		defer resp.Body.Close()
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
+		defer safeio.Close(resp.Body)
+		msg := safeio.ReadAllLimitBestEffort(resp.Body, 16*1024)
 		return nil, fmt.Errorf("gemini returned %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
 
 	events := make(chan StreamEvent)
 	go func() {
 		defer close(events)
-		defer resp.Body.Close()
+		defer safeio.Close(resp.Body)
 
 		scanner := bufio.NewScanner(resp.Body)
 		scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
